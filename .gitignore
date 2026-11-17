@@ -1,0 +1,16 @@
+# Build outputs
+/aegis-mq
+/aegis-mq.exe
+
+# Local SQLite data
+/aegis-mq.db
+/aegis-mq.db-journal
+/aegis-mq.db-shm
+/aegis-mq.db-wal
+
+# Local TLS private keys
+*.key
+
+# OS-generated files
+.DS_Store
+Thumbs.db

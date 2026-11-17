@@ -1,0 +1,40 @@
+struct App {}
+
+impl App {
+    fn main(self) -> Int {
+        let os = Os {}
+        let cfg0 = Config {}.defaults()
+        let mut cfg = Config {}.from_env(cfg0)
+        let cfg_path = os.env("AEGIS_MQ_CONFIG")
+        let mut path = "aegis-mq.toml"
+        if cfg_path != "" {
+            path = cfg_path
+        }
+        cfg = Config {}.load_file(cfg, path)
+        println("Aegis MQ listening on " + cfg.host + ":" + str(cfg.port))
+        if cfg.persist {
+            println("persistence: " + cfg.db_path)
+        }
+        let net = Net {}
+        if net.init() != 0 {
+            println("net init failed")
+            return 1
+        }
+        let tcp_l = net.listen(cfg.host, cfg.port)
+        if tcp_l == null {
+            println("tcp listen failed")
+            return 1
+        }
+        let mut has_tls = false
+        let mut tls_l: Handle[TcpListener] = null
+        if cfg.tls_cert != "" {
+            tls_l = net.listen_tls(cfg.host, cfg.tls_port, cfg.tls_cert, cfg.tls_key)
+            if tls_l != null {
+                has_tls = true
+            }
+        }
+        let srv = Server {}.new(cfg, net, tcp_l, tls_l, has_tls)
+        srv.run(net)
+        return 0
+    }
+}

@@ -1,0 +1,339 @@
+struct Client {
+    mut conn: Handle[TcpConn],
+    mut buf: Str,
+    mut outbuf: Str,
+    mut id: Str,
+    mut subscribed: Str,
+    mut mode: Int,
+    mut closed: Bool,
+    mut is_tls: Bool,
+    mut empty_reads: Int,
+}
+
+struct Server {
+    mut broker: Broker,
+    mut persist: Persist,
+    mut host: Str,
+    mut port: Int,
+    mut udp_port: Int,
+    mut clients: List[Client],
+    mut next_client: Int,
+    mut tcp_listener: Handle[TcpListener],
+    mut tls_listener: Handle[TcpListener],
+    mut has_tls: Bool,
+    mut udp_sock: Handle[UdpSocket],
+    mut running: Bool,
+}
+
+impl Server {
+    fn new(self, cfg: Config, net: Net, tcp_l: Handle[TcpListener], tls_l: Handle[TcpListener], has_tls: Bool) -> Server {
+        let udp_s = net.udp_socket()
+        net.udp_bind(udp_s, cfg.host, cfg.udp_port)
+        net.udp_set_nonblocking(udp_s, true)
+        let mut persist = Persist { db: null, enabled: false }
+        if cfg.persist {
+            persist = Persist {}.new(cfg.db_path)
+        }
+        let mut broker = Broker { queues: {}, exchanges: {}, next_msg: 1, next_tag: 1 }
+        if persist.is_enabled() {
+            let qnames = persist.load_queue_names()
+            let mut i = 0
+            while i < qnames.length() {
+                let qn = qnames[i]
+                broker.declare_queue(qn, true)
+                let msgs = persist.load_messages(qn)
+                let mut j = 0
+                while j < msgs.length() {
+                    broker.publish("", qn, msgs[j])
+                    j = j + 1
+                }
+                i = i + 1
+            }
+        }
+        broker.declare_exchange("amq.direct", "direct")
+        broker.declare_exchange("amq.fanout", "fanout")
+        broker.declare_exchange("amq.topic", "topic")
+        broker.declare_queue("default", false)
+        broker.bind("default", "amq.direct", "default")
+        let srv = Server {
+            broker: broker,
+            persist: persist,
+            host: cfg.host,
+            port: cfg.port,
+            udp_port: cfg.udp_port,
+            clients: [],
+            next_client: 1,
+            tcp_listener: tcp_l,
+            tls_listener: tls_l,
+            has_tls: has_tls,
+            udp_sock: udp_s,
+            running: true,
+        }
+        return srv
+    }
+
+    fn add_client(mut self, conn: Handle[TcpConn], tls: Bool) {
+        let id = "c" + str(self.next_client)
+        self.next_client = self.next_client + 1
+        let c = Client { conn: conn, buf: "", outbuf: "", id: id, subscribed: "", mode: 0, closed: false, is_tls: tls, empty_reads: 0 }
+        self.clients.append(c)
+        println("accepted client " + id)
+    }
+
+    fn handle_udp(self, pkt: UdpPacket) {
+        let net = Net {}
+        let reply = "AEGIS-MQ " + self.host + " " + str(self.port)
+        net.udp_sendto(self.udp_sock, reply, pkt.host, pkt.port)
+    }
+
+    fn handle_http(self, req: Request) -> Response {
+        let http = Http {}
+        if req.path == "/health" {
+            return http.respond_ok("ok")
+        }
+        if req.path == "/queues" {
+            let ks = self.broker.list_queues()
+            let mut body = "["
+            let mut i = 0
+            while i < ks.length() {
+                if i > 0 { body = body + "," }
+                body = body + "\"" + ks[i] + "\""
+                i = i + 1
+            }
+            body = body + "]"
+            return http.respond_json(body)
+        }
+        if req.path == "/stats" {
+            let ks = self.broker.list_queues()
+            let mut total = 0
+            let mut i = 0
+            while i < ks.length() {
+                total = total + self.broker.queue_depth(ks[i])
+                i = i + 1
+            }
+            return http.respond_json(`{"queues":` + str(ks.length()) + `,"pending":` + str(total) + `}`)
+        }
+        return http.respond_404()
+    }
+
+    fn handle_connection(mut self, net: Net, conn: Handle[TcpConn]) {
+        net.set_timeout(conn, 50, 50)
+        println("accepted client")
+        let http = Http {}
+        let mut buf = ""
+        let mut outbuf = ""
+        let mut mode = 0
+        let mut closed = false
+        let mut empty_reads = 0
+        while !closed {
+            let chunk = net.recv(conn, 4096)
+            if chunk != "" {
+                empty_reads = 0
+                if mode == 0 {
+                    buf = buf + chunk
+                    if buf.index_of("\r\n\r\n") >= 0 {
+                        let req = http.parse_request(buf)
+                        if http.is_valid(req) && http.ws_is_upgrade(req) {
+                            let resp = http.ws_upgrade_response(req)
+                            net.send(conn, http.response_text(resp))
+                            mode = 2
+                            buf = ""
+                        } else if http.is_valid(req) {
+                            let resp = self.handle_http(req)
+                            net.send(conn, http.response_text(resp))
+                            closed = true
+                            buf = ""
+                        } else {
+                            mode = 1
+                        }
+                    } else if buf.index_of("\n") >= 0 {
+                        mode = 1
+                    }
+                } else if mode == 1 {
+                    buf = buf + chunk
+                }
+                    } else {
+                        empty_reads = empty_reads + 1
+                        if empty_reads > 1000 {
+                            closed = true
+                        }
+                    }
+            if mode == 1 {
+                while buf.index_of("\n") >= 0 {
+                    let idx = buf.index_of("\n")
+                    let line = buf.substring(0, idx)
+                    buf = buf.substring(idx + 1, buf.length())
+                    let parts = line.trim().split(" ")
+                    if parts.length() > 0 {
+                        let cmd = parts[0]
+                        if cmd == "CONNECT" {
+                            let mut cid = "anon"
+                            if parts.length() >= 2 { cid = parts[1] }
+                            net.send(conn, "OK " + cid + "\n")
+                        } else if cmd == "DECLARE_QUEUE" {
+                            let name = parts[1]
+                            let mut durable = false
+                            if parts.length() >= 3 {
+                                if parts[2] == "durable" || parts[2] == "true" { durable = true }
+                            }
+                            let r = self.broker.declare_queue(name, durable)
+                            if durable && self.persist.is_enabled() {
+                                self.persist.save_queue(name, durable)
+                            }
+                            net.send(conn, r + "\n")
+                        } else if cmd == "DECLARE_EXCHANGE" {
+                            let name = parts[1]
+                            let kind = parts[2]
+                            let r = self.broker.declare_exchange(name, kind)
+                            if self.persist.is_enabled() {
+                                self.persist.save_exchange(name, kind)
+                            }
+                            net.send(conn, r + "\n")
+                        } else if cmd == "BIND" {
+                            let q = parts[1]
+                            let ex = parts[2]
+                            let key = parts[3]
+                            let r = self.broker.bind(q, ex, key)
+                            if self.persist.is_enabled() {
+                                self.persist.save_binding(ex, q, key)
+                            }
+                            net.send(conn, r + "\n")
+                        } else if cmd == "PUBLISH" {
+                            // PUBLISH <queue-or-exchange:routing_key> <payload...>
+                            let target = parts[1]
+                            let mut ex = ""
+                            let mut key = target
+                            if target.index_of(":") >= 0 {
+                                let tparts = target.split(":")
+                                ex = tparts[0]
+                                key = tparts[1]
+                            }
+                            let mut payload = ""
+                            if parts.length() >= 3 {
+                                let rest = parts.slice(2, parts.length())
+                                payload = rest.join(" ")
+                            }
+                            let targets = self.broker.route(ex, key)
+                            if self.persist.is_enabled() {
+                                let mut ti = 0
+                                while ti < targets.length() {
+                                    let qn = targets[ti]
+                                    let mut durable = false
+                                    if self.broker.has_queue(qn) {
+                                        let q = self.broker.queues[qn]
+                                        durable = q.durable
+                                    }
+                                    if durable {
+                                        self.persist.save_message(qn, payload)
+                                    }
+                                    ti = ti + 1
+                                }
+                            }
+                            let n = self.broker.publish(ex, key, payload)
+                            net.send(conn, "OK published " + str(n) + "\n")
+                        } else if cmd == "SUBSCRIBE" {
+                            net.send(conn, "OK subscribed " + parts[1] + "\n")
+                            let mut pending = self.broker.consume(parts[1])
+                            while pending != "" {
+                                net.send(conn, "DELIVER " + parts[1] + " " + pending + "\n")
+                                pending = self.broker.consume(parts[1])
+                            }
+                        } else if cmd == "CONSUME" {
+                            let res = self.broker.consume(parts[1])
+                            if res == "" {
+                                net.send(conn, "EMPTY\n")
+                            } else {
+                                net.send(conn, "MESSAGE " + res + "\n")
+                            }
+                        } else if cmd == "ACK" {
+                            let tag = parts[1].to_int()
+                            match tag {
+                                ok(v) => {
+                                    let okk = self.broker.ack(v)
+                                    if okk && self.persist.is_enabled() {
+                                        self.persist.mark_acked(v)
+                                    }
+                                    if okk { net.send(conn, "OK\n") } else { net.send(conn, "ERR unknown tag\n") }
+                                }
+                                err(e) => { net.send(conn, "ERR bad tag\n") }
+                            }
+                        } else if cmd == "NACK" {
+                            let tag = parts[1].to_int()
+                            match tag {
+                                ok(v) => {
+                                    let okk = self.broker.nack(v)
+                                    if okk && self.persist.is_enabled() {
+                                        self.persist.mark_nacked(v)
+                                    }
+                                    if okk { net.send(conn, "OK\n") } else { net.send(conn, "ERR unknown tag\n") }
+                                }
+                                err(e) => { net.send(conn, "ERR bad tag\n") }
+                            }
+                        } else if cmd == "DELETE_QUEUE" {
+                            let r = self.broker.delete_queue(parts[1])
+                            net.send(conn, r + "\n")
+                        } else if cmd == "LIST_QUEUES" {
+                            let ks = self.broker.list_queues()
+                            net.send(conn, "QUEUES " + ks.join(",") + "\n")
+                        } else if cmd == "PING" {
+                            net.send(conn, "PONG\n")
+                        } else if cmd == "QUIT" || cmd == "EXIT" || cmd == "exit" || cmd == "quit" {
+                            closed = true
+                        } else {
+                            net.send(conn, "ERR unknown command\n")
+                        }
+                    }
+                }
+            }
+            if mode == 2 {
+                let w = http.ws_recv(conn, 4096)
+                if w != "" {
+                    net.send(conn, "OK\n")
+                }
+            }
+            if outbuf != "" {
+                let n = net.send(conn, outbuf)
+                if n > 0 {
+                    if n >= outbuf.length() {
+                        outbuf = ""
+                    } else {
+                        outbuf = outbuf.substring(n, outbuf.length())
+                    }
+                } else if n < 0 {
+                    closed = true
+                }
+            }
+            let time = Time {}
+            time.sleep_ms(10)
+        }
+        net.close_conn(conn)
+        println("connection closed")
+    }
+
+    fn run(mut self, net: Net) {
+        let l = self.tcp_listener
+        net.listener_set_timeout(l, 100, 100)
+        loop {
+            if !self.running { break }
+            // udp discovery
+            let pkt = net.udp_recvfrom(self.udp_sock, 1024)
+            if pkt.data != "" {
+                self.handle_udp(pkt)
+            }
+            // accept tcp
+            let conn = net.accept(l)
+            if conn != null {
+                self.handle_connection(net, conn)
+            }
+            // accept tls
+            if self.has_tls {
+                let conn2 = net.accept(self.tls_listener)
+                if conn2 != null {
+                    self.handle_connection(net, conn2)
+                }
+            }
+            let time = Time {}
+            time.sleep_ms(10)
+        }
+    }
+}

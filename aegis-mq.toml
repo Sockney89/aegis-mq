@@ -1,0 +1,9 @@
+# Aegis MQ configuration
+host = "0.0.0.0"
+port = 5672
+tls_port = 5673
+tls_cert = ""
+tls_key = ""
+db_path = "aegis-mq.db"
+persist = true
+udp_port = 5674

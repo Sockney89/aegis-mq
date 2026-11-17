@@ -1,0 +1,82 @@
+struct Config {
+    mut host: Str,
+    mut port: Int,
+    mut tls_port: Int,
+    mut tls_cert: Str,
+    mut tls_key: Str,
+    mut db_path: Str,
+    mut persist: Bool,
+    mut udp_port: Int,
+    mut max_clients: Int,
+}
+
+impl Config {
+    fn defaults(self) -> Config {
+        return Config {
+            host: "0.0.0.0",
+            port: 5672,
+            tls_port: 5673,
+            tls_cert: "",
+            tls_key: "",
+            db_path: "aegis-mq.db",
+            persist: true,
+            udp_port: 5674,
+            max_clients: 256,
+        }
+    }
+
+    fn from_env(self, c: Config) -> Config {
+        let os = Os {}
+        let mut cfg = c
+        if os.has_env("AEGIS_MQ_HOST") { cfg.host = os.env("AEGIS_MQ_HOST") }
+        if os.has_env("AEGIS_MQ_PORT") {
+            match os.env("AEGIS_MQ_PORT").to_int() { ok(v) => { cfg.port = v } err(e) => {} }
+        }
+        if os.has_env("AEGIS_MQ_TLS_PORT") {
+            match os.env("AEGIS_MQ_TLS_PORT").to_int() { ok(v) => { cfg.tls_port = v } err(e) => {} }
+        }
+        if os.has_env("AEGIS_MQ_TLS_CERT") { cfg.tls_cert = os.env("AEGIS_MQ_TLS_CERT") }
+        if os.has_env("AEGIS_MQ_TLS_KEY") { cfg.tls_key = os.env("AEGIS_MQ_TLS_KEY") }
+        if os.has_env("AEGIS_MQ_DB") { cfg.db_path = os.env("AEGIS_MQ_DB") }
+        if os.has_env("AEGIS_MQ_PERSIST") {
+            let v = os.env("AEGIS_MQ_PERSIST")
+            cfg.persist = v == "1" || v == "true" || v == "yes"
+        }
+        if os.has_env("AEGIS_MQ_UDP_PORT") {
+            match os.env("AEGIS_MQ_UDP_PORT").to_int() { ok(v) => { cfg.udp_port = v } err(e) => {} }
+        }
+        return cfg
+    }
+
+    fn load_file(self, c: Config, path: Str) -> Config {
+        let os = Os {}
+        let mut cfg = c
+        if !file_exists(path) {
+            return cfg
+        }
+        match read_file(path) {
+            ok(text) => {
+                let t = Toml {}
+                let m = t.parse(text)
+                let h = t.get(m, "host")
+                if h != "" { cfg.host = h }
+                let p = t.get_int(m, "port")
+                if p != 0 { cfg.port = p }
+                let tp = t.get_int(m, "tls_port")
+                if tp != 0 { cfg.tls_port = tp }
+                let cert = t.get(m, "tls_cert")
+                if cert != "" { cfg.tls_cert = cert }
+                let key = t.get(m, "tls_key")
+                if key != "" { cfg.tls_key = key }
+                let db = t.get(m, "db_path")
+                if db != "" { cfg.db_path = db }
+                let per = t.get(m, "persist")
+                if per != "" { cfg.persist = per == "true" || per == "1" || per == "yes" }
+                let up = t.get_int(m, "udp_port")
+                if up != 0 { cfg.udp_port = up }
+            }
+            err(e) => {}
+        }
+        return cfg
+    }
+}

@@ -1,0 +1,5 @@
+name = "aegis-mq"
+version = "0.1.0"
+sources = ["src/**/*.aegis", "helper/*.c"]
+main = "App::main"
+stdlib = "C:/Users/b-admin/AppData/Local/Aegis/stdlib"
