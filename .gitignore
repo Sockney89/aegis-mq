@@ -1,6 +1,10 @@
 # Build outputs
 /aegis-mq
 /aegis-mq.exe
+/broker_test
+/broker_test.exe
+/protocol_test
+/protocol_test.exe
 
 # Local SQLite data
 /aegis-mq.db
@@ -10,6 +14,11 @@
 
 # Local TLS private keys
 *.key
+
+# Local run artifacts
+/*.log
+/aegis_failed.ll
+/.aegis/
 
 # OS-generated files
 .DS_Store

@@ -1,0 +1,65 @@
+// One client connection: buffers, protocol mode, subscription and the tags
+// this client currently holds in flight.
+//
+// The mode is an Int code rather than an enum field: Aegis 0.9.0's codegen
+// rejects enum-typed struct fields, so enum values are used for local dispatch
+// and structs store their scalar representation.
+
+let MQ_MODE_HANDSHAKE: Int = 0
+let MQ_MODE_LINE: Int = 1
+let MQ_MODE_WS: Int = 2
+let MQ_MODE_CLOSED: Int = 3
+
+struct MqSession {
+    mut conn: Handle[TcpConn],
+    mut id: Int,
+    mut name: Str,
+    mut buf: Str,
+    mut out: Str,
+    mut mode: Int,
+    mut subscribed: Str,
+    mut closing: Bool,
+    mut inflight: List[Int],
+}
+
+impl MqSession {
+    fn new(self, conn: Handle[TcpConn], id: Int) -> MqSession {
+        return MqSession {
+            conn: conn,
+            id: id,
+            name: "anon",
+            buf: "",
+            out: "",
+            mode: MQ_MODE_HANDSHAKE,
+            subscribed: "",
+            closing: false,
+            inflight: [],
+        }
+    }
+
+    fn push(mut self, text: Str) {
+        self.out = self.out + text
+    }
+
+    fn is_ws(self) -> Bool {
+        return self.mode == MQ_MODE_WS
+    }
+
+    fn is_closed(self) -> Bool {
+        return self.mode == MQ_MODE_CLOSED
+    }
+
+    fn take_line(mut self) -> Option[Str] {
+        let idx = self.buf.index_of("\n")
+        if idx < 0 {
+            return none
+        }
+        let line = self.buf.substring(0, idx)
+        self.buf = self.buf.substring(idx + 1, self.buf.length())
+        return some(line.trim())
+    }
+
+    fn release_tag(mut self, tag: Int) {
+        self.inflight = self.inflight.filter(|t: Int| t != tag)
+    }
+}

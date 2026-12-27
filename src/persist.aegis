@@ -1,32 +1,53 @@
-extern "C" fn mq_sqlite_open(path: Str, out db: Handle[SqliteDb]) -> Int
-extern "C" fn mq_sqlite_close(db: Handle[SqliteDb]) -> Int
-extern "C" fn mq_sqlite_exec(db: Handle[SqliteDb], sql: Str) -> Int
-extern "C" fn mq_sqlite_prepare(db: Handle[SqliteDb], sql: Str, out stmt: Handle[SqliteStmt]) -> Int
-extern "C" fn mq_sqlite_step(stmt: Handle[SqliteStmt]) -> Int
-extern "C" fn mq_sqlite_column_text(stmt: Handle[SqliteStmt], i: Int) -> Str
-extern "C" fn mq_sqlite_column_int(stmt: Handle[SqliteStmt], i: Int) -> Int
-extern "C" fn mq_sqlite_column_count(stmt: Handle[SqliteStmt]) -> Int
-extern "C" fn mq_sqlite_finalize(stmt: Handle[SqliteStmt])
-extern "C" fn mq_sqlite_errmsg(db: Handle[SqliteDb]) -> Str
-extern "C" fn mq_sqlite_last_insert_rowid(db: Handle[SqliteDb]) -> Int
+// Persistence on top of the Aegis database facade and the SQLite driver.
+//
+// `Db`/`Stmt`/`Rows` (vendor/aegis-db/db.aegis) carry the typed access and
+// error mapping; `SqliteDriver` (vendor/aegis-db/sqlite.aegis) is the driver.
+// Statements use bound parameters, never string-built SQL.
+
+let G_SQLITE_DRIVER: SqliteDriver = SqliteDriver {}
+
+struct MqStoredQueue {
+    mut name: Str,
+    mut durable: Bool,
+}
+
+struct MqStoredExchange {
+    mut name: Str,
+    mut kind: Str,
+}
+
+struct MqStoredBinding {
+    mut exchange: Str,
+    mut queue: Str,
+    mut key: Str,
+}
+
+struct MqStoredMessage {
+    mut id: Int,
+    mut queue: Str,
+    mut payload: Str,
+}
 
 struct Persist {
-    mut db: Handle[SqliteDb],
+    mut conn: Handle[Conn],
     mut enabled: Bool,
 }
 
 impl Persist {
-    fn new(self, path: Str) -> Persist {
-        let mut p = Persist { db: null, enabled: false }
-        let rc = mq_sqlite_open(path, out db)
-        if rc == 0 && db != null {
-            p.db = db
-            p.enabled = true
-            mq_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS queues (name TEXT PRIMARY KEY, durable INTEGER);")
-            mq_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS exchanges (name TEXT PRIMARY KEY, kind TEXT);")
-            mq_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS bindings (exchange TEXT, queue TEXT, routing_key TEXT);")
-            mq_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT, payload TEXT, state INTEGER DEFAULT 0, tag INTEGER DEFAULT 0);")
+    fn new(self, path: Str, wanted: Bool) -> Persist {
+        if !wanted {
+            return Persist { conn: null, enabled: false }
         }
+        let conn = G_SQLITE_DRIVER.open(path)
+        if conn == null {
+            return Persist { conn: null, enabled: false }
+        }
+        let p = Persist { conn: conn, enabled: true }
+        let d1 = p.exec("CREATE TABLE IF NOT EXISTS queues (name TEXT PRIMARY KEY, durable INTEGER);")
+        let d2 = p.exec("CREATE TABLE IF NOT EXISTS exchanges (name TEXT PRIMARY KEY, kind TEXT);")
+        let d3 = p.exec("CREATE TABLE IF NOT EXISTS bindings (exchange TEXT, queue TEXT, routing_key TEXT);")
+        let d4 = p.exec("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, queue TEXT, payload TEXT, state INTEGER DEFAULT 0, tag INTEGER DEFAULT 0);")
+        let d5 = p.exec("UPDATE messages SET state = 0, tag = 0 WHERE state = 1;")
         return p
     }
 
@@ -34,101 +55,238 @@ impl Persist {
         return self.enabled
     }
 
-    fn close(mut self) {
-        if self.enabled {
-            mq_sqlite_close(self.db)
-            self.enabled = false
+    fn run_sql(self, sql: Str) -> Result[Int, Str] {
+        let db = Db { driver: &DbDriver(G_SQLITE_DRIVER), conn: self.conn }
+        return db.exec(sql)
+    }
+
+    fn exec(self, sql: Str) -> Result[Int, Str] {
+        if !self.enabled {
+            return ok(0)
         }
+        return self.run_sql(sql)
     }
 
-    fn exec(self, sql: Str) -> Int {
+    fn save_queue(self, name: Str, durable: Bool) -> Int {
         if !self.enabled { return 0 }
-        return mq_sqlite_exec(self.db, sql)
-    }
-
-    fn esc(self, s: Str) -> Str {
-        // minimal single-quote escaping
-        return s.replace("'", "''")
-    }
-
-    fn save_queue(self, name: Str, durable: Bool) {
-        if !self.enabled { return }
-        let mut d = 0
-        if durable { d = 1 }
-        let sql = "INSERT OR REPLACE INTO queues (name, durable) VALUES ('" + self.esc(name) + "', " + str(d) + ");"
-        mq_sqlite_exec(self.db, sql)
-    }
-
-    fn save_exchange(self, name: Str, kind: Str) {
-        if !self.enabled { return }
-        let sql = "INSERT OR REPLACE INTO exchanges (name, kind) VALUES ('" + self.esc(name) + "', '" + self.esc(kind) + "');"
-        mq_sqlite_exec(self.db, sql)
-    }
-
-    fn save_binding(self, exchange: Str, queue: Str, key: Str) {
-        if !self.enabled { return }
-        let sql = "INSERT INTO bindings (exchange, queue, routing_key) VALUES ('" + self.esc(exchange) + "', '" + self.esc(queue) + "', '" + self.esc(key) + "');"
-        mq_sqlite_exec(self.db, sql)
-    }
-
-    fn save_message(self, queue: Str, payload: Str) -> Int {
-        if !self.enabled { return 0 }
-        let sql = "INSERT INTO messages (queue, payload, state, tag) VALUES ('" + self.esc(queue) + "', '" + self.esc(payload) + "', 0, 0);"
-        mq_sqlite_exec(self.db, sql)
-        return mq_sqlite_last_insert_rowid(self.db)
-    }
-
-    fn mark_delivered(self, tag: Int) {
-        if !self.enabled { return }
-        let sql = "UPDATE messages SET state = 1, tag = " + str(tag) + " WHERE tag = 0 AND state = 0;"
-        // not precise; ok for showcase
-        mq_sqlite_exec(self.db, sql)
-    }
-
-    fn mark_acked(self, tag: Int) {
-        if !self.enabled { return }
-        let sql = "DELETE FROM messages WHERE tag = " + str(tag) + ";"
-        mq_sqlite_exec(self.db, sql)
-    }
-
-    fn mark_nacked(self, tag: Int) {
-        if !self.enabled { return }
-        let sql = "UPDATE messages SET state = 0, tag = 0 WHERE tag = " + str(tag) + ";"
-        mq_sqlite_exec(self.db, sql)
-    }
-
-    fn load_queue_names(self) -> List[Str] {
-        let mut out: List[Str] = []
-        if !self.enabled { return out }
-        let rc = mq_sqlite_prepare(self.db, "SELECT name FROM queues;", out stmt)
-        if rc != 0 { return out }
-        loop {
-            let s = mq_sqlite_step(stmt)
-            if s == 100 {
-                out.append(mq_sqlite_column_text(stmt, 0))
-            } else {
-                break
+        let db = Db { driver: &DbDriver(G_SQLITE_DRIVER), conn: self.conn }
+        match db.prepare("INSERT OR REPLACE INTO queues (name, durable) VALUES (?, ?)") {
+            ok(st) => {
+                let b1 = st.bind_text(1, name)
+                let mut d = 0
+                if durable { d = 1 }
+                let b2 = st.bind_int(2, d)
+                let rc = st.step()
+                let fin = st.close()
+                return rc
             }
+            err(e) => { return -1 }
         }
-        mq_sqlite_finalize(stmt)
+    }
+
+    fn save_exchange(self, name: Str, kind: Str) -> Int {
+        if !self.enabled { return 0 }
+        let db = Db { driver: &DbDriver(G_SQLITE_DRIVER), conn: self.conn }
+        match db.prepare("INSERT OR REPLACE INTO exchanges (name, kind) VALUES (?, ?)") {
+            ok(st) => {
+                let b1 = st.bind_text(1, name)
+                let b2 = st.bind_text(2, kind)
+                let rc = st.step()
+                let fin = st.close()
+                return rc
+            }
+            err(e) => { return -1 }
+        }
+    }
+
+    fn save_binding(self, exchange: Str, queue: Str, key: Str) -> Int {
+        if !self.enabled { return 0 }
+        let db = Db { driver: &DbDriver(G_SQLITE_DRIVER), conn: self.conn }
+        match db.prepare("INSERT INTO bindings (exchange, queue, routing_key) VALUES (?, ?, ?)") {
+            ok(st) => {
+                let b1 = st.bind_text(1, exchange)
+                let b2 = st.bind_text(2, queue)
+                let b3 = st.bind_text(3, key)
+                let rc = st.step()
+                let fin = st.close()
+                return rc
+            }
+            err(e) => { return -1 }
+        }
+    }
+
+    fn save_message(self, id: Int, queue: Str, payload: Str) -> Int {
+        if !self.enabled { return 0 }
+        let db = Db { driver: &DbDriver(G_SQLITE_DRIVER), conn: self.conn }
+        match db.prepare("INSERT OR REPLACE INTO messages (id, queue, payload, state, tag) VALUES (?, ?, ?, 0, 0)") {
+            ok(st) => {
+                let b1 = st.bind_int(1, id)
+                let b2 = st.bind_text(2, queue)
+                let b3 = st.bind_text(3, payload)
+                let rc = st.step()
+                let fin = st.close()
+                return rc
+            }
+            err(e) => { return -1 }
+        }
+    }
+
+    fn mark_delivered(self, id: Int) -> Int {
+        if !self.enabled { return 0 }
+        let db = Db { driver: &DbDriver(G_SQLITE_DRIVER), conn: self.conn }
+        match db.prepare("UPDATE messages SET state = 1 WHERE id = ?") {
+            ok(st) => {
+                let b1 = st.bind_int(1, id)
+                let rc = st.step()
+                let fin = st.close()
+                return rc
+            }
+            err(e) => { return -1 }
+        }
+    }
+
+    fn mark_acked(self, id: Int) -> Int {
+        if !self.enabled { return 0 }
+        let db = Db { driver: &DbDriver(G_SQLITE_DRIVER), conn: self.conn }
+        match db.prepare("DELETE FROM messages WHERE id = ?") {
+            ok(st) => {
+                let b1 = st.bind_int(1, id)
+                let rc = st.step()
+                let fin = st.close()
+                return rc
+            }
+            err(e) => { return -1 }
+        }
+    }
+
+    fn mark_nacked(self, id: Int) -> Int {
+        if !self.enabled { return 0 }
+        let db = Db { driver: &DbDriver(G_SQLITE_DRIVER), conn: self.conn }
+        match db.prepare("UPDATE messages SET state = 0, tag = 0 WHERE id = ?") {
+            ok(st) => {
+                let b1 = st.bind_int(1, id)
+                let rc = st.step()
+                let fin = st.close()
+                return rc
+            }
+            err(e) => { return -1 }
+        }
+    }
+
+    fn delete_queue(self, name: Str) -> Int {
+        if !self.enabled { return 0 }
+        let db = Db { driver: &DbDriver(G_SQLITE_DRIVER), conn: self.conn }
+        match db.prepare("DELETE FROM queues WHERE name = ?") {
+            ok(st) => {
+                let b1 = st.bind_text(1, name)
+                let rc = st.step()
+                let fin = st.close()
+            }
+            err(e) => { return -1 }
+        }
+        match db.prepare("DELETE FROM bindings WHERE queue = ?") {
+            ok(st) => {
+                let b1 = st.bind_text(1, name)
+                let rc = st.step()
+                let fin = st.close()
+            }
+            err(e) => { return -1 }
+        }
+        match db.prepare("DELETE FROM messages WHERE queue = ?") {
+            ok(st) => {
+                let b1 = st.bind_text(1, name)
+                let rc = st.step()
+                let fin = st.close()
+            }
+            err(e) => { return -1 }
+        }
+        return 0
+    }
+
+    fn load_queues(self) -> List[MqStoredQueue] {
+        let mut out: List[MqStoredQueue] = []
+        if !self.enabled { return out }
+        let db = Db { driver: &DbDriver(G_SQLITE_DRIVER), conn: self.conn }
+        match db.query("SELECT name, durable FROM queues") {
+            ok(rows) => {
+                while rows.next() {
+                    out.append(MqStoredQueue { name: rows.get_str(0), durable: rows.get_int(1) != 0 })
+                }
+                let closed = rows.close()
+            }
+            err(e) => { }
+        }
         return out
     }
 
-    fn load_messages(self, queue: Str) -> List[Str] {
-        let mut out: List[Str] = []
+    fn load_exchanges(self) -> List[MqStoredExchange] {
+        let mut out: List[MqStoredExchange] = []
         if !self.enabled { return out }
-        let sql = "SELECT payload FROM messages WHERE queue = '" + self.esc(queue) + "' AND state = 0;"
-        let rc = mq_sqlite_prepare(self.db, sql, out stmt)
-        if rc != 0 { return out }
-        loop {
-            let s = mq_sqlite_step(stmt)
-            if s == 100 {
-                out.append(mq_sqlite_column_text(stmt, 0))
-            } else {
-                break
+        let db = Db { driver: &DbDriver(G_SQLITE_DRIVER), conn: self.conn }
+        match db.query("SELECT name, kind FROM exchanges") {
+            ok(rows) => {
+                while rows.next() {
+                    out.append(MqStoredExchange { name: rows.get_str(0), kind: rows.get_str(1) })
+                }
+                let closed = rows.close()
             }
+            err(e) => { }
         }
-        mq_sqlite_finalize(stmt)
         return out
+    }
+
+    fn load_bindings(self) -> List[MqStoredBinding] {
+        let mut out: List[MqStoredBinding] = []
+        if !self.enabled { return out }
+        let db = Db { driver: &DbDriver(G_SQLITE_DRIVER), conn: self.conn }
+        match db.query("SELECT exchange, queue, routing_key FROM bindings") {
+            ok(rows) => {
+                while rows.next() {
+                    out.append(MqStoredBinding { exchange: rows.get_str(0), queue: rows.get_str(1), key: rows.get_str(2) })
+                }
+                let closed = rows.close()
+            }
+            err(e) => { }
+        }
+        return out
+    }
+
+    fn load_messages(self) -> List[MqStoredMessage] {
+        let mut out: List[MqStoredMessage] = []
+        if !self.enabled { return out }
+        let db = Db { driver: &DbDriver(G_SQLITE_DRIVER), conn: self.conn }
+        match db.query("SELECT id, queue, payload FROM messages WHERE state = 0 ORDER BY id") {
+            ok(rows) => {
+                while rows.next() {
+                    out.append(MqStoredMessage { id: rows.get_int(0), queue: rows.get_str(1), payload: rows.get_str(2) })
+                }
+                let closed = rows.close()
+            }
+            err(e) => { }
+        }
+        return out
+    }
+
+    fn pending_count(self) -> Int {
+        let mut n = 0
+        if !self.enabled { return 0 }
+        let db = Db { driver: &DbDriver(G_SQLITE_DRIVER), conn: self.conn }
+        match db.query("SELECT COUNT(*) FROM messages") {
+            ok(rows) => {
+                if rows.next() {
+                    n = rows.get_int(0)
+                }
+                let closed = rows.close()
+            }
+            err(e) => { }
+        }
+        return n
+    }
+
+    fn close(self) -> Int {
+        if !self.enabled {
+            return 0
+        }
+        return G_SQLITE_DRIVER.close(self.conn)
     }
 }

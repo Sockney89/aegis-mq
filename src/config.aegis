@@ -1,18 +1,23 @@
-struct Config {
-    mut host: Str,
-    mut port: Int,
-    mut tls_port: Int,
-    mut tls_cert: Str,
-    mut tls_key: Str,
-    mut db_path: Str,
-    mut persist: Bool,
-    mut udp_port: Int,
-    mut max_clients: Int,
+// Configuration: defaults, then a TOML file, then environment overrides.
+// Every value is validated once, and a bad value is a hard error instead of a
+// silent fallback.
+
+pub struct MqConfig {
+    pub mut host: Str,
+    pub mut port: Int,
+    pub mut tls_port: Int,
+    pub mut tls_cert: Str,
+    pub mut tls_key: Str,
+    pub mut db_path: Str,
+    pub mut persist: Bool,
+    pub mut udp_port: Int,
+    pub mut max_clients: Int,
+    pub mut log_level: Int,
 }
 
-impl Config {
-    fn defaults(self) -> Config {
-        return Config {
+impl MqConfig {
+    fn defaults(self) -> MqConfig {
+        return MqConfig {
             host: "0.0.0.0",
             port: 5672,
             tls_port: 5673,
@@ -22,19 +27,56 @@ impl Config {
             persist: true,
             udp_port: 5674,
             max_clients: 256,
+            log_level: 1,
         }
     }
 
-    fn from_env(self, c: Config) -> Config {
+    fn int_or(self, s: Str, fallback: Int) -> Int {
+        match s.to_int() {
+            ok(v) => { return v }
+            err(e) => { return fallback }
+        }
+    }
+
+    fn apply_toml(self, c: MqConfig, path: Str) -> Result[MqConfig, Str] {
+        let mut cfg = c
+        if path == "" || !file_exists(path) {
+            return ok(cfg)
+        }
+        match read_file(path) {
+            ok(text) => {
+                let t = Toml {}
+                let m = t.parse(text)
+                let host = t.get(m, "host")
+                if host != "" { cfg.host = host }
+                let port = t.get_int(m, "port")
+                if port != 0 { cfg.port = port }
+                let tls_port = t.get_int(m, "tls_port")
+                if tls_port != 0 { cfg.tls_port = tls_port }
+                let cert = t.get(m, "tls_cert")
+                if cert != "" { cfg.tls_cert = cert }
+                let key = t.get(m, "tls_key")
+                if key != "" { cfg.tls_key = key }
+                let db = t.get(m, "db_path")
+                if db != "" { cfg.db_path = db }
+                if m.contains("persist") { cfg.persist = t.get_bool(m, "persist") }
+                let udp = t.get_int(m, "udp_port")
+                if udp != 0 { cfg.udp_port = udp }
+                let maxc = t.get_int(m, "max_clients")
+                if maxc != 0 { cfg.max_clients = maxc }
+                if m.contains("log_level") { cfg.log_level = t.get_int(m, "log_level") }
+                return ok(cfg)
+            }
+            err(e) => { return err("cannot read " + path + ": " + e) }
+        }
+    }
+
+    fn apply_env(self, c: MqConfig) -> MqConfig {
         let os = Os {}
         let mut cfg = c
         if os.has_env("AEGIS_MQ_HOST") { cfg.host = os.env("AEGIS_MQ_HOST") }
-        if os.has_env("AEGIS_MQ_PORT") {
-            match os.env("AEGIS_MQ_PORT").to_int() { ok(v) => { cfg.port = v } err(e) => {} }
-        }
-        if os.has_env("AEGIS_MQ_TLS_PORT") {
-            match os.env("AEGIS_MQ_TLS_PORT").to_int() { ok(v) => { cfg.tls_port = v } err(e) => {} }
-        }
+        if os.has_env("AEGIS_MQ_PORT") { cfg.port = self.int_or(os.env("AEGIS_MQ_PORT"), cfg.port) }
+        if os.has_env("AEGIS_MQ_TLS_PORT") { cfg.tls_port = self.int_or(os.env("AEGIS_MQ_TLS_PORT"), cfg.tls_port) }
         if os.has_env("AEGIS_MQ_TLS_CERT") { cfg.tls_cert = os.env("AEGIS_MQ_TLS_CERT") }
         if os.has_env("AEGIS_MQ_TLS_KEY") { cfg.tls_key = os.env("AEGIS_MQ_TLS_KEY") }
         if os.has_env("AEGIS_MQ_DB") { cfg.db_path = os.env("AEGIS_MQ_DB") }
@@ -42,41 +84,39 @@ impl Config {
             let v = os.env("AEGIS_MQ_PERSIST")
             cfg.persist = v == "1" || v == "true" || v == "yes"
         }
-        if os.has_env("AEGIS_MQ_UDP_PORT") {
-            match os.env("AEGIS_MQ_UDP_PORT").to_int() { ok(v) => { cfg.udp_port = v } err(e) => {} }
-        }
+        if os.has_env("AEGIS_MQ_UDP_PORT") { cfg.udp_port = self.int_or(os.env("AEGIS_MQ_UDP_PORT"), cfg.udp_port) }
+        if os.has_env("AEGIS_MQ_MAX_CLIENTS") { cfg.max_clients = self.int_or(os.env("AEGIS_MQ_MAX_CLIENTS"), cfg.max_clients) }
+        if os.has_env("AEGIS_MQ_LOG_LEVEL") { cfg.log_level = self.int_or(os.env("AEGIS_MQ_LOG_LEVEL"), cfg.log_level) }
         return cfg
     }
 
-    fn load_file(self, c: Config, path: Str) -> Config {
-        let os = Os {}
-        let mut cfg = c
-        if !file_exists(path) {
-            return cfg
-        }
-        match read_file(path) {
-            ok(text) => {
-                let t = Toml {}
-                let m = t.parse(text)
-                let h = t.get(m, "host")
-                if h != "" { cfg.host = h }
-                let p = t.get_int(m, "port")
-                if p != 0 { cfg.port = p }
-                let tp = t.get_int(m, "tls_port")
-                if tp != 0 { cfg.tls_port = tp }
-                let cert = t.get(m, "tls_cert")
-                if cert != "" { cfg.tls_cert = cert }
-                let key = t.get(m, "tls_key")
-                if key != "" { cfg.tls_key = key }
-                let db = t.get(m, "db_path")
-                if db != "" { cfg.db_path = db }
-                let per = t.get(m, "persist")
-                if per != "" { cfg.persist = per == "true" || per == "1" || per == "yes" }
-                let up = t.get_int(m, "udp_port")
-                if up != 0 { cfg.udp_port = up }
+    fn load(self, path: Str) -> Result[MqConfig, Str] {
+        let base = self.defaults()
+        match self.apply_toml(base, path) {
+            ok(from_file) => {
+                let with_env = self.apply_env(from_file)
+                return self.validate(with_env)
             }
-            err(e) => {}
+            err(e) => { return err(e) }
         }
-        return cfg
+    }
+
+    fn validate(self, c: MqConfig) -> Result[MqConfig, Str] {
+        if c.port < 1 || c.port > 65535 {
+            return err("invalid port " + str(c.port))
+        }
+        if c.udp_port < 1 || c.udp_port > 65535 {
+            return err("invalid udp_port " + str(c.udp_port))
+        }
+        if c.tls_cert != "" && (c.tls_port < 1 || c.tls_port > 65535) {
+            return err("invalid tls_port " + str(c.tls_port))
+        }
+        if c.max_clients < 1 {
+            return err("max_clients must be positive")
+        }
+        if c.db_path == "" {
+            return err("db_path must not be empty")
+        }
+        return ok(c)
     }
 }

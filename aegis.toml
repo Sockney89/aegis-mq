@@ -1,5 +1,4 @@
 name = "aegis-mq"
-version = "0.1.0"
-sources = ["src/**/*.aegis", "helper/*.c"]
+version = "0.2.0"
+sources = ["vendor/aegis-db/*.aegis", "src/**/*.aegis", "vendor/sqlite3.c"]
 main = "App::main"
-stdlib = "C:/Users/b-admin/AppData/Local/Aegis/stdlib"

@@ -1,0 +1,86 @@
+// Protocol parser unit suite. Build & run:
+//   aegis src/protocol.aegis tests/protocol_test.aegis `
+//         --main Tests::main --emit-exe protocol_test.exe
+//   ./protocol_test.exe
+
+struct Tests {}
+
+impl Tests {
+    fn main(self) -> Int {
+        let t = Test {}
+        let mut passed = 0
+        let mut failed = 0
+        let p = MqProtocol {}
+
+        match p.parse("CONNECT alice") {
+            MqCommand::Connect(name) => {
+                if t.assert_eq_str(name, "alice", "connect name") { passed = passed + 1 } else { failed = failed + 1 }
+            }
+            _ => { failed = failed + 1 }
+        }
+
+        match p.parse("CONNECT") {
+            MqCommand::Connect(name) => {
+                if t.assert_eq_str(name, "anon", "connect default") { passed = passed + 1 } else { failed = failed + 1 }
+            }
+            _ => { failed = failed + 1 }
+        }
+
+        match p.parse("DECLARE QUEUE jobs DURABLE") {
+            MqCommand::DeclareQueue(name, durable) => {
+                if t.assert_eq_str(name, "jobs", "declare name") { passed = passed + 1 } else { failed = failed + 1 }
+                if t.assert_true(durable, "declare durable") { passed = passed + 1 } else { failed = failed + 1 }
+            }
+            _ => { failed = failed + 1 }
+        }
+
+        match p.parse("DECLARE EXCHANGE events topic") {
+            MqCommand::DeclareExchange(name, kind) => {
+                if t.assert_eq_str(name, "events", "exchange name") { passed = passed + 1 } else { failed = failed + 1 }
+                if t.assert_eq_str(p.kind_name(kind), "topic", "exchange kind") { passed = passed + 1 } else { failed = failed + 1 }
+            }
+            _ => { failed = failed + 1 }
+        }
+
+        match p.parse("PUBLISH amq.topic a.b payload words here") {
+            MqCommand::Publish(exchange, key, payload) => {
+                if t.assert_eq_str(exchange, "amq.topic", "publish exchange") { passed = passed + 1 } else { failed = failed + 1 }
+                if t.assert_eq_str(key, "a.b", "publish key") { passed = passed + 1 } else { failed = failed + 1 }
+                if t.assert_eq_str(payload, "payload words here", "publish payload") { passed = passed + 1 } else { failed = failed + 1 }
+            }
+            _ => { failed = failed + 1 }
+        }
+
+        match p.parse("PUBLISH - tasks hi") {
+            MqCommand::Publish(exchange, key, payload) => {
+                if t.assert_eq_str(exchange, "", "default exchange alias") { passed = passed + 1 } else { failed = failed + 1 }
+            }
+            _ => { failed = failed + 1 }
+        }
+
+        match p.parse("ACK 42") {
+            MqCommand::Ack(tag) => {
+                if t.assert_eq_int(tag, 42, "ack tag") { passed = passed + 1 } else { failed = failed + 1 }
+            }
+            _ => { failed = failed + 1 }
+        }
+
+        match p.parse("NACK nope") {
+            MqCommand::Nack(tag) => {
+                if t.assert_eq_int(tag, 0, "bad tag becomes 0") { passed = passed + 1 } else { failed = failed + 1 }
+            }
+            _ => { failed = failed + 1 }
+        }
+
+        match p.parse("NOPE x") {
+            MqCommand::Unknown(raw) => {
+                if t.assert_eq_str(raw, "NOPE", "unknown command") { passed = passed + 1 } else { failed = failed + 1 }
+            }
+            _ => { failed = failed + 1 }
+        }
+
+        t.run("protocol", failed == 0)
+        t.summary(passed, failed)
+        return failed
+    }
+}

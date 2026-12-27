@@ -1,0 +1,105 @@
+// sqlite: the reference DbDriver implementation over the SQLite C API.
+// Opt-in: it needs stdlib/db/db.aegis for the traits and the SQLite library
+// (or the amalgamation) at link time.
+//
+//   aegis app.aegis stdlib\db\db.aegis stdlib\db\sqlite.aegis vendor\sqlite3.c `
+//         -l ws2_32 --emit-exe app.exe --main App::main
+//
+// Strings are bound with a NULL destructor (SQLITE_STATIC): Aegis strings
+// are never freed, so the buffer outlives the statement.
+
+extern "C" fn sqlite3_open(path: Str, out db: Handle[Conn]) -> i32
+extern "C" fn sqlite3_close(db: Handle[Conn]) -> i32
+extern "C" fn sqlite3_errmsg(db: Handle[Conn]) -> Str
+extern "C" fn sqlite3_exec(db: Handle[Conn], sql: Str, cb: Handle[Cb], data: Handle[Data], out errmsg: Str) -> i32
+extern "C" fn sqlite3_prepare_v2(db: Handle[Conn], sql: Str, n: i32, out stmt: Handle[Stmt], tail: Handle[Tail]) -> i32
+extern "C" fn sqlite3_bind_text(stmt: Handle[Stmt], i: i32, v: Str, n: i32, dtor: Handle[Dtor]) -> i32
+extern "C" fn sqlite3_bind_int64(stmt: Handle[Stmt], i: i32, v: Int) -> i32
+extern "C" fn sqlite3_bind_double(stmt: Handle[Stmt], i: i32, v: Float) -> i32
+extern "C" fn sqlite3_step(stmt: Handle[Stmt]) -> i32
+extern "C" fn sqlite3_finalize(stmt: Handle[Stmt]) -> i32
+extern "C" fn sqlite3_column_count(stmt: Handle[Stmt]) -> i32
+extern "C" fn sqlite3_column_name(stmt: Handle[Stmt], i: i32) -> Str
+extern "C" fn sqlite3_column_text(stmt: Handle[Stmt], i: i32) -> Str
+extern "C" fn sqlite3_column_int64(stmt: Handle[Stmt], i: i32) -> Int
+extern "C" fn sqlite3_column_double(stmt: Handle[Stmt], i: i32) -> Float
+
+struct SqliteDriver { }
+
+impl DbDriver for SqliteDriver {
+    fn open(self, dsn: Str) -> Handle[Conn] {
+        let rc = sqlite3_open(dsn, out db)
+        if rc.to_int() != 0 {
+            return null
+        }
+        return db
+    }
+
+    fn close(self, conn: Handle[Conn]) -> Int {
+        return sqlite3_close(conn).to_int()
+    }
+
+    fn errmsg(self, conn: Handle[Conn]) -> Str {
+        return sqlite3_errmsg(conn)
+    }
+
+    fn exec(self, conn: Handle[Conn], sql: Str) -> Int {
+        let rc = sqlite3_exec(conn, sql, null, null, out emsg)
+        return rc.to_int()
+    }
+
+    fn prepare(self, conn: Handle[Conn], sql: Str) -> Handle[Stmt] {
+        let rc = sqlite3_prepare_v2(conn, sql, -1, out stmt, null)
+        if rc.to_int() != 0 {
+            return null
+        }
+        return stmt
+    }
+
+    fn bind_text(self, stmt: Handle[Stmt], i: Int, v: Str) -> Int {
+        return sqlite3_bind_text(stmt, i.to_i32(), v, -1, null).to_int()
+    }
+
+    fn bind_int(self, stmt: Handle[Stmt], i: Int, v: Int) -> Int {
+        return sqlite3_bind_int64(stmt, i.to_i32(), v).to_int()
+    }
+
+    fn bind_float(self, stmt: Handle[Stmt], i: Int, v: Float) -> Int {
+        return sqlite3_bind_double(stmt, i.to_i32(), v).to_int()
+    }
+
+    fn step(self, stmt: Handle[Stmt]) -> Int {
+        let rc = sqlite3_step(stmt).to_int()
+        if rc == 100 {
+            return 1
+        }
+        if rc == 101 {
+            return 0
+        }
+        return -1
+    }
+
+    fn finalize(self, stmt: Handle[Stmt]) -> Int {
+        return sqlite3_finalize(stmt).to_int()
+    }
+
+    fn col_count(self, stmt: Handle[Stmt]) -> Int {
+        return sqlite3_column_count(stmt).to_int()
+    }
+
+    fn col_name(self, stmt: Handle[Stmt], i: Int) -> Str {
+        return sqlite3_column_name(stmt, i.to_i32())
+    }
+
+    fn col_str(self, stmt: Handle[Stmt], i: Int) -> Str {
+        return sqlite3_column_text(stmt, i.to_i32())
+    }
+
+    fn col_int(self, stmt: Handle[Stmt], i: Int) -> Int {
+        return sqlite3_column_int64(stmt, i.to_i32())
+    }
+
+    fn col_float(self, stmt: Handle[Stmt], i: Int) -> Float {
+        return sqlite3_column_double(stmt, i.to_i32())
+    }
+}

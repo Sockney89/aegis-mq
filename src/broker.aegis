@@ -1,89 +1,123 @@
-struct Message {
-    mut id: Int,
-    mut payload: Str,
-    mut status: Int,
-    mut tag: Int,
+// In-memory broker: queues, exchanges, routing, delivery and acknowledgement.
+//
+// Messages are kept in a Map keyed by their stable id, so ack/nack/delete are
+// O(1) removals instead of list rebuilds.
+
+pub struct MqMessage {
+    pub mut id: Int,
+    pub mut payload: Str,
+    pub mut inflight: Bool,
+    pub mut tag: Int,
 }
 
-struct Queue {
-    mut name: Str,
-    mut durable: Bool,
-    mut messages: List[Message],
-    mut rr: Int,
+pub struct MqQueue {
+    pub mut name: Str,
+    pub mut durable: Bool,
+    pub mut messages: Map[Int, MqMessage],
 }
 
-struct Exchange {
-    mut name: Str,
-    mut kind: Str,
-    mut bindings: Map[Str, List[Str]],
+pub struct MqExchange {
+    pub mut name: Str,
+    pub mut kind: Str,
+    pub mut bindings: Map[Str, List[Str]],
 }
 
-struct Broker {
-    mut queues: Map[Str, Queue],
-    mut exchanges: Map[Str, Exchange],
-    mut next_msg: Int,
-    mut next_tag: Int,
+pub struct MqDelivery {
+    pub mut queue: Str,
+    pub mut id: Int,
+    pub mut tag: Int,
+    pub mut payload: Str,
+}
+
+pub struct MqPublished {
+    pub mut queue: Str,
+    pub mut id: Int,
+    pub mut payload: Str,
+}
+
+pub struct MqStats {
+    pub mut queues: Int,
+    pub mut pending: Int,
+    pub mut inflight: Int,
+    pub mut exchanges: Int,
+    pub mut bindings: Int,
+    pub mut delivered: Int,
+}
+
+pub struct Broker {
+    pub mut queues: Map[Str, MqQueue],
+    pub mut exchanges: Map[Str, MqExchange],
+    pub mut next_msg: Int,
+    pub mut delivered: Int,
 }
 
 impl Broker {
     fn new(self) -> Broker {
-        let mut b = Broker { queues: {}, exchanges: {}, next_msg: 1, next_tag: 1 }
-        // default exchange is implicit (name "")
-        return b
+        return Broker { queues: {}, exchanges: {}, next_msg: 1, delivered: 0 }
     }
 
     fn has_queue(self, name: Str) -> Bool {
         return self.queues.contains(name)
     }
 
-    fn declare_queue(mut self, name: Str, durable: Bool) -> Str {
-        if self.queues.contains(name) {
-            return "OK queue exists"
-        }
-        let q = Queue { name: name, durable: durable, messages: [], rr: 0 }
-        self.queues.insert(name, q)
-        return "OK"
+    fn has_exchange(self, name: Str) -> Bool {
+        return self.exchanges.contains(name)
     }
 
-    fn declare_exchange(mut self, name: Str, kind: Str) -> Str {
+    requires name != ""
+    fn declare_queue(mut self, name: Str, durable: Bool) -> Result[Str, Str] {
+        if self.queues.contains(name) {
+            if durable {
+                let mut q = self.queues[name]
+                if !q.durable {
+                    q.durable = true
+                    self.queues.insert(name, q)
+                }
+            }
+            return ok("queue exists")
+        }
+        let q = MqQueue { name: name, durable: durable, messages: {} }
+        self.queues.insert(name, q)
+        return ok("declared")
+    }
+
+    requires name != ""
+    fn declare_exchange(mut self, name: Str, kind: MqExchangeKind) -> Result[Str, Str] {
         if name == "" {
-            return "ERR default exchange implicit"
+            return err("default exchange is implicit")
         }
         if self.exchanges.contains(name) {
-            return "OK exchange exists"
+            return ok("exchange exists")
         }
-        let ex = Exchange { name: name, kind: kind, bindings: {} }
+        let ex = MqExchange { name: name, kind: MqProtocol {}.kind_name(kind), bindings: {} }
         self.exchanges.insert(name, ex)
-        return "OK"
+        return ok("declared")
     }
 
-    fn bind(mut self, queue: Str, exchange: Str, key: Str) -> Str {
+    fn bind(mut self, queue: Str, exchange: Str, key: Str) -> Result[Str, Str] {
         if !self.queues.contains(queue) {
-            return "ERR unknown queue"
+            return err("unknown queue")
         }
-        if exchange != "" && !self.exchanges.contains(exchange) {
-            return "ERR unknown exchange"
+        if exchange == "" {
+            // The default exchange routes by queue name; no binding is needed.
+            return ok("default exchange")
         }
-        let mut ex = Exchange { name: exchange, kind: "direct", bindings: {} }
-        if exchange != "" {
-            ex = self.exchanges[exchange]
+        if !self.exchanges.contains(exchange) {
+            return err("unknown exchange")
         }
+        let mut ex = self.exchanges[exchange]
         let mut qs = ex.bindings.get_or(key, [])
         if !qs.contains(queue) {
             qs.append(queue)
         }
         ex.bindings.insert(key, qs)
-        if exchange != "" {
-            self.exchanges.insert(exchange, ex)
-        }
-        // store default exchange bindings under ""? We'll handle routing separately.
-        return "OK"
+        self.exchanges.insert(exchange, ex)
+        return ok("bound")
     }
 
     fn route(self, exchange: Str, key: Str) -> List[Str] {
         let mut res: List[Str] = []
         if exchange == "" {
-            // default exchange: queue named key
             if self.queues.contains(key) {
                 res.append(key)
             }
@@ -93,64 +127,48 @@ impl Broker {
             return res
         }
         let ex = self.exchanges[exchange]
-        if ex.kind == "fanout" {
-            let ks = ex.bindings.keys()
-            let mut i = 0
-            while i < ks.length() {
-                let qs = ex.bindings[ks[i]]
-                let mut j = 0
-                while j < qs.length() {
-                    if !res.contains(qs[j]) {
-                        res.append(qs[j])
+        let kind = MqProtocol {}.kind(ex.kind)
+        match kind {
+            MqExchangeKind::Fanout => {
+                loop (k, qs) in ex.bindings {
+                    loop q in qs {
+                        res.append(q)
                     }
-                    j = j + 1
                 }
-                i = i + 1
             }
-            return res
-        }
-        if ex.bindings.contains(key) {
-            let qs = ex.bindings[key]
-            let mut i = 0
-            while i < qs.length() {
-                if !res.contains(qs[i]) {
-                    res.append(qs[i])
-                }
-                i = i + 1
-            }
-        }
-        // topic matching
-        if ex.kind == "topic" {
-            let ks = ex.bindings.keys()
-            let mut i = 0
-            while i < ks.length() {
-                let pat = ks[i]
-                if self.topic_match(pat, key) {
-                    let qs = ex.bindings[pat]
-                    let mut j = 0
-                    while j < qs.length() {
-                        if !res.contains(qs[j]) {
-                            res.append(qs[j])
+            MqExchangeKind::Topic => {
+                let ks = ex.bindings.keys()
+                let mut i = 0
+                while i < ks.length() {
+                    let pat = ks[i]
+                    if self.topic_match(pat, key) {
+                        let qs = ex.bindings[pat]
+                        loop q in qs {
+                            res.append(q)
                         }
-                        j = j + 1
+                    }
+                    i = i + 1
+                }
+            }
+            MqExchangeKind::Direct => {
+                if ex.bindings.contains(key) {
+                    let qs = ex.bindings[key]
+                    loop q in qs {
+                        res.append(q)
                     }
                 }
-                i = i + 1
             }
         }
-        return res
+        return res.dedupe()
     }
 
     fn topic_match(self, pattern: Str, key: Str) -> Bool {
         let pparts = pattern.split(".")
         let kparts = key.split(".")
-        // simple recursive-ish with # handling
-        // handle # by dynamic programming not; implement recursive function
         return self.topic_match_rec(pparts, 0, kparts, 0)
     }
 
     fn topic_match_rec(self, pparts: List[Str], pi: Int, kparts: List[Str], ki: Int) -> Bool {
-        // if both consumed
         if pi >= pparts.length() && ki >= kparts.length() {
             return true
         }
@@ -159,11 +177,9 @@ impl Broker {
         }
         let p = pparts[pi]
         if p == "#" {
-            // match zero or more
             if pi == pparts.length() - 1 {
                 return true
             }
-            // try consume ki.. 
             let mut k = ki
             while k <= kparts.length() {
                 if self.topic_match_rec(pparts, pi + 1, kparts, k) {
@@ -182,85 +198,79 @@ impl Broker {
         return false
     }
 
-    fn publish(mut self, exchange: Str, key: Str, payload: Str) -> Int {
+    fn publish(mut self, exchange: Str, key: Str, payload: Str) -> List[MqPublished] {
         let targets = self.route(exchange, key)
-        let mut count = 0
-        let mut i = 0
-        while i < targets.length() {
-            let qn = targets[i]
+        let mut published: List[MqPublished] = []
+        loop qn in targets {
             if self.queues.contains(qn) {
-                let mut q = self.queues[qn]
+                let id = self.next_msg
                 self.next_msg = self.next_msg + 1
-                let msg = Message { id: self.next_msg, payload: payload, status: 0, tag: 0 }
-                q.messages.append(msg)
+                let mut q = self.queues[qn]
+                q.messages.insert(id, MqMessage { id: id, payload: payload, inflight: false, tag: 0 })
                 self.queues.insert(qn, q)
-                count = count + 1
+                published.append(MqPublished { queue: qn, id: id, payload: payload })
             }
-            i = i + 1
         }
-        return count
+        return published
     }
 
-    fn consume(mut self, queue: Str) -> Str {
-        // returns "tag|payload" or ""
+    fn restore(mut self, queue: Str, id: Int, payload: Str) {
         if !self.queues.contains(queue) {
-            return ""
+            let ignored = self.declare_queue(queue, true)
         }
         let mut q = self.queues[queue]
-        // find first ready
-        let mut idx = -1
+        q.messages.insert(id, MqMessage { id: id, payload: payload, inflight: false, tag: 0 })
+        self.queues.insert(queue, q)
+        if id >= self.next_msg {
+            self.next_msg = id + 1
+        }
+    }
+
+    fn consume(mut self, queue: Str) -> Option[MqDelivery] {
+        if !self.queues.contains(queue) {
+            return none
+        }
+        let mut q = self.queues[queue]
+        let ks = q.messages.keys()
+        let mut best = -1
         let mut i = 0
-        while i < q.messages.length() {
-            if q.messages[i].status == 0 {
-                idx = i
-                break
+        while i < ks.length() {
+            let id = ks[i]
+            let m = q.messages[id]
+            if !m.inflight {
+                if best < 0 || id < best {
+                    best = id
+                }
             }
             i = i + 1
         }
-        if idx < 0 {
-            return ""
+        if best < 0 {
+            return none
         }
-        self.next_tag = self.next_tag + 1
-        let tag = self.next_tag
-        let mut newmsgs: List[Message] = []
-        let mut i2 = 0
-        while i2 < q.messages.length() {
-            if i2 == idx {
-                let mut m = q.messages[i2]
-                m.status = 1
-                m.tag = tag
-                newmsgs.append(m)
-            } else {
-                newmsgs.append(q.messages[i2])
-            }
-            i2 = i2 + 1
-        }
-        q.messages = newmsgs
-        let payload = q.messages[idx].payload
+        let tag = best
+        let mut m = q.messages[best]
+        m.inflight = true
+        m.tag = tag
+        let payload = m.payload
+        q.messages.insert(best, m)
         self.queues.insert(queue, q)
-        return str(tag) + "|" + payload
+        self.delivered = self.delivered + 1
+        return some(MqDelivery { queue: queue, id: best, tag: tag, payload: payload })
     }
 
+    requires tag > 0
     fn ack(mut self, tag: Int) -> Bool {
-        // find message with tag and remove
         let ks = self.queues.keys()
         let mut qi = 0
         while qi < ks.length() {
             let qn = ks[qi]
             let mut q = self.queues[qn]
+            let ids = q.messages.keys()
             let mut i = 0
-            while i < q.messages.length() {
-                if q.messages[i].tag == tag && q.messages[i].status == 1 {
-                    // remove i
-                    let mut newmsgs: List[Message] = []
-                    let mut j = 0
-                    while j < q.messages.length() {
-                        if j != i {
-                            newmsgs.append(q.messages[j])
-                        }
-                        j = j + 1
-                    }
-                    q.messages = newmsgs
+            while i < ids.length() {
+                let m = q.messages[ids[i]]
+                if m.tag == tag && self.is_inflight(m) {
+                    q.messages.remove(ids[i])
                     self.queues.insert(qn, q)
                     return true
                 }
@@ -271,29 +281,22 @@ impl Broker {
         return false
     }
 
+    requires tag > 0
     fn nack(mut self, tag: Int) -> Bool {
         let ks = self.queues.keys()
         let mut qi = 0
         while qi < ks.length() {
             let qn = ks[qi]
             let mut q = self.queues[qn]
+            let ids = q.messages.keys()
             let mut i = 0
-            while i < q.messages.length() {
-                if q.messages[i].tag == tag && q.messages[i].status == 1 {
-                    let mut newmsgs: List[Message] = []
-                    let mut j = 0
-                    while j < q.messages.length() {
-                        if j == i {
-                            let mut m = q.messages[j]
-                            m.status = 0
-                            m.tag = 0
-                            newmsgs.append(m)
-                        } else {
-                            newmsgs.append(q.messages[j])
-                        }
-                        j = j + 1
-                    }
-                    q.messages = newmsgs
+            while i < ids.length() {
+                let id = ids[i]
+                let mut m = q.messages[id]
+                if m.tag == tag && self.is_inflight(m) {
+                    m.inflight = false
+                    m.tag = 0
+                    q.messages.insert(id, m)
                     self.queues.insert(qn, q)
                     return true
                 }
@@ -304,14 +307,20 @@ impl Broker {
         return false
     }
 
+    fn is_inflight(self, m: MqMessage) -> Bool {
+        return m.inflight
+    }
+
     fn queue_depth(self, name: Str) -> Int {
-        if !self.queues.contains(name) { return 0 }
+        if !self.queues.contains(name) {
+            return 0
+        }
         let q = self.queues[name]
         let mut n = 0
-        let mut i = 0
-        while i < q.messages.length() {
-            if q.messages[i].status == 0 { n = n + 1 }
-            i = i + 1
+        loop (id, m) in q.messages {
+            if !m.inflight {
+                n = n + 1
+            }
         }
         return n
     }
@@ -320,19 +329,43 @@ impl Broker {
         return self.queues.keys()
     }
 
-    fn delete_queue(mut self, name: Str) -> Str {
-        if !self.queues.contains(name) { return "ERR unknown queue" }
-        // remove from map? Map has remove? builtin? Need check. Use rebuild map.
-        let mut newm: Map[Str, Queue] = {}
-        let ks = self.queues.keys()
-        let mut i = 0
-        while i < ks.length() {
-            if ks[i] != name {
-                newm.insert(ks[i], self.queues[ks[i]])
-            }
-            i = i + 1
+    fn list_exchanges(self) -> List[Str] {
+        return self.exchanges.keys()
+    }
+
+    fn delete_queue(mut self, name: Str) -> Result[Str, Str] {
+        if !self.queues.contains(name) {
+            return err("unknown queue")
         }
-        self.queues = newm
-        return "OK"
+        let removed = self.queues.remove(name)
+        return ok("deleted")
+    }
+
+    fn stats(self) -> MqStats {
+        let mut pending = 0
+        let mut inflight = 0
+        loop (qn, q) in self.queues {
+            loop (id, m) in q.messages {
+                if m.inflight {
+                    inflight = inflight + 1
+                } else {
+                    pending = pending + 1
+                }
+            }
+        }
+        let mut bindings = 0
+        loop (en, ex) in self.exchanges {
+            loop (key, qs) in ex.bindings {
+                bindings = bindings + qs.length()
+            }
+        }
+        return MqStats {
+            queues: self.queues.length(),
+            pending: pending,
+            inflight: inflight,
+            exchanges: self.exchanges.length(),
+            bindings: bindings,
+            delivered: self.delivered,
+        }
     }
 }

@@ -1,0 +1,90 @@
+// JSON views shared by the HTTP management API and the WebSocket API.
+
+struct MqHttpApi {}
+
+impl MqHttpApi {
+    fn queues_json(self, broker: Broker) -> Str {
+        let mut arr: List[Json] = []
+        let names = broker.list_queues()
+        loop qn in names {
+            let q = broker.queues[qn]
+            let mut o: Map[Str, Json] = {}
+            o.insert("name", Json::Str(q.name))
+            o.insert("durable", Json::Bool(q.durable))
+            o.insert("messages", Json::Int(q.messages.length()))
+            o.insert("pending", Json::Int(broker.queue_depth(qn)))
+            arr.append(Json::Obj(o))
+        }
+        return JsonParser {}.to_string(Json::Arr(arr))
+    }
+
+    fn exchanges_json(self, broker: Broker) -> Str {
+        let mut arr: List[Json] = []
+        let names = broker.list_exchanges()
+        loop en in names {
+            let ex = broker.exchanges[en]
+            let mut o: Map[Str, Json] = {}
+            o.insert("name", Json::Str(ex.name))
+            o.insert("kind", Json::Str(ex.kind))
+            o.insert("bindings", Json::Int(ex.bindings.length()))
+            arr.append(Json::Obj(o))
+        }
+        return JsonParser {}.to_string(Json::Arr(arr))
+    }
+
+    fn bindings_json(self, broker: Broker) -> Str {
+        let mut arr: List[Json] = []
+        let names = broker.list_exchanges()
+        loop en in names {
+            let ex = broker.exchanges[en]
+            loop (key, qs) in ex.bindings {
+                loop q in qs {
+                    let mut o: Map[Str, Json] = {}
+                    o.insert("exchange", Json::Str(ex.name))
+                    o.insert("queue", Json::Str(q))
+                    o.insert("routing_key", Json::Str(key))
+                    arr.append(Json::Obj(o))
+                }
+            }
+        }
+        return JsonParser {}.to_string(Json::Arr(arr))
+    }
+
+    fn stats_json(self, stats: MqStats) -> Str {
+        let mut o: Map[Str, Json] = {}
+        o.insert("queues", Json::Int(stats.queues))
+        o.insert("pending", Json::Int(stats.pending))
+        o.insert("inflight", Json::Int(stats.inflight))
+        o.insert("exchanges", Json::Int(stats.exchanges))
+        o.insert("bindings", Json::Int(stats.bindings))
+        o.insert("delivered", Json::Int(stats.delivered))
+        return JsonParser {}.to_string(Json::Obj(o))
+    }
+
+    fn metrics_json(self, stats: MqStats, clients: Int, uptime_ms: Int) -> Str {
+        let mut o: Map[Str, Json] = {}
+        o.insert("mq_queues", Json::Int(stats.queues))
+        o.insert("mq_pending", Json::Int(stats.pending))
+        o.insert("mq_inflight", Json::Int(stats.inflight))
+        o.insert("mq_delivered", Json::Int(stats.delivered))
+        o.insert("mq_clients", Json::Int(clients))
+        o.insert("mq_uptime_ms", Json::Int(uptime_ms))
+        return JsonParser {}.to_string(Json::Obj(o))
+    }
+
+    fn reply_json(self, success: Bool, msg: Str) -> Str {
+        let mut o: Map[Str, Json] = {}
+        o.insert("ok", Json::Bool(success))
+        o.insert("message", Json::Str(msg))
+        return JsonParser {}.to_string(Json::Obj(o))
+    }
+
+    fn delivery_json(self, queue: Str, tag: Int, payload: Str) -> Str {
+        let mut o: Map[Str, Json] = {}
+        o.insert("type", Json::Str("deliver"))
+        o.insert("queue", Json::Str(queue))
+        o.insert("tag", Json::Int(tag))
+        o.insert("payload", Json::Str(payload))
+        return JsonParser {}.to_string(Json::Obj(o))
+    }
+}

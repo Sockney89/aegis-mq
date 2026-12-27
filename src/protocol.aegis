@@ -1,0 +1,158 @@
+// MQ/2 line protocol: parsing and the typed command model.
+//
+// Requests are whitespace-separated tokens, one command per line:
+//   CONNECT <name>
+//   DECLARE QUEUE <name> [DURABLE]
+//   DECLARE EXCHANGE <name> <direct|fanout|topic>
+//   BIND <queue> <exchange> <routing-key>
+//   PUBLISH <exchange|-> <routing-key> <payload...>
+//   SUBSCRIBE <queue>
+//   CONSUME <queue>
+//   ACK <tag>
+//   NACK <tag>
+//   DELETE QUEUE <name>
+//   LIST QUEUES
+//   STATS
+//   PING
+//   QUIT
+
+enum MqExchangeKind {
+    Direct,
+    Fanout,
+    Topic,
+}
+
+enum MqCommand {
+    Hello(Int),
+    Connect(Str),
+    DeclareQueue(Str, Bool),
+    DeclareExchange(Str, MqExchangeKind),
+    Bind(Str, Str, Str),
+    Publish(Str, Str, Str),
+    Subscribe(Str),
+    Consume(Str),
+    Ack(Int),
+    Nack(Int),
+    DeleteQueue(Str),
+    ListQueues,
+    Stats,
+    Ping,
+    Quit,
+    Unknown(Str),
+}
+
+pub struct MqProtocol {}
+
+impl MqProtocol {
+    fn kind(self, name: Str) -> MqExchangeKind {
+        if name == "fanout" {
+            return MqExchangeKind::Fanout
+        }
+        if name == "topic" {
+            return MqExchangeKind::Topic
+        }
+        return MqExchangeKind::Direct
+    }
+
+    fn kind_name(self, kind: MqExchangeKind) -> Str {
+        match kind {
+            MqExchangeKind::Direct => { return "direct" }
+            MqExchangeKind::Fanout => { return "fanout" }
+            MqExchangeKind::Topic => { return "topic" }
+        }
+    }
+
+    fn tokens(self, line: Str) -> List[Str] {
+        let raw = line.trim().split(" ")
+        return raw.filter(|p: Str| p != "")
+    }
+
+    fn arg(self, parts: List[Str], i: Int) -> Str {
+        if i >= 0 && i < parts.length() {
+            return parts[i]
+        }
+        return ""
+    }
+
+    fn to_int(self, s: Str, fallback: Int) -> Int {
+        match s.to_int() {
+            ok(v) => { return v }
+            err(e) => { return fallback }
+        }
+    }
+
+    fn parse(self, line: Str) -> MqCommand {
+        let parts = self.tokens(line)
+        if parts.length() == 0 {
+            return MqCommand::Unknown("")
+        }
+        let cmd = parts[0]
+        if cmd == "MQ/2" || cmd == "HELLO" {
+            return MqCommand::Hello(2)
+        }
+        if cmd == "CONNECT" {
+            let name = self.arg(parts, 1)
+            if name == "" {
+                return MqCommand::Connect("anon")
+            }
+            return MqCommand::Connect(name)
+        }
+        if cmd == "DECLARE" {
+            let what = self.arg(parts, 1)
+            let name = self.arg(parts, 2)
+            if what == "QUEUE" {
+                let flag = self.arg(parts, 3)
+                let durable = flag == "DURABLE" || flag == "durable" || flag == "true"
+                return MqCommand::DeclareQueue(name, durable)
+            }
+            if what == "EXCHANGE" {
+                return MqCommand::DeclareExchange(name, self.kind(self.arg(parts, 3)))
+            }
+            return MqCommand::Unknown(cmd)
+        }
+        if cmd == "BIND" {
+            return MqCommand::Bind(self.arg(parts, 1), self.arg(parts, 2), self.arg(parts, 3))
+        }
+        if cmd == "PUBLISH" {
+            let mut exchange = self.arg(parts, 1)
+            if exchange == "-" {
+                exchange = ""
+            }
+            let key = self.arg(parts, 2)
+            let rest = parts.slice(3, parts.length())
+            let payload = rest.join(" ")
+            return MqCommand::Publish(exchange, key, payload)
+        }
+        if cmd == "SUBSCRIBE" {
+            return MqCommand::Subscribe(self.arg(parts, 1))
+        }
+        if cmd == "CONSUME" {
+            return MqCommand::Consume(self.arg(parts, 1))
+        }
+        if cmd == "ACK" {
+            return MqCommand::Ack(self.to_int(self.arg(parts, 1), 0))
+        }
+        if cmd == "NACK" {
+            return MqCommand::Nack(self.to_int(self.arg(parts, 1), 0))
+        }
+        if cmd == "DELETE" {
+            if self.arg(parts, 1) == "QUEUE" {
+                return MqCommand::DeleteQueue(self.arg(parts, 2))
+            }
+            return MqCommand::Unknown(cmd)
+        }
+        if cmd == "LIST" {
+            return MqCommand::ListQueues
+        }
+        if cmd == "STATS" {
+            return MqCommand::Stats
+        }
+        if cmd == "PING" {
+            return MqCommand::Ping
+        }
+        if cmd == "QUIT" || cmd == "EXIT" {
+            return MqCommand::Quit
+        }
+        return MqCommand::Unknown(cmd)
+    }
+}

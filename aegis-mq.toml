@@ -7,3 +7,5 @@ tls_key = ""
 db_path = "aegis-mq.db"
 persist = true
 udp_port = 5674
+max_clients = 256
+log_level = 1

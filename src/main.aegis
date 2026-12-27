@@ -1,39 +1,67 @@
+// Entry point: configuration, listeners, persistence and the server loop.
+
 struct App {}
 
 impl App {
     fn main(self) -> Int {
         let os = Os {}
-        let cfg0 = Config {}.defaults()
-        let mut cfg = Config {}.from_env(cfg0)
-        let cfg_path = os.env("AEGIS_MQ_CONFIG")
+        let cli = Cli {}
         let mut path = "aegis-mq.toml"
-        if cfg_path != "" {
-            path = cfg_path
+        if os.has_env("AEGIS_MQ_CONFIG") {
+            path = os.env("AEGIS_MQ_CONFIG")
         }
-        cfg = Config {}.load_file(cfg, path)
-        println("Aegis MQ listening on " + cfg.host + ":" + str(cfg.port))
+        let from_cli = cli.get_option("config")
+        if from_cli != "" {
+            path = from_cli
+        }
+
+        let mut cfg = MqConfig {}.defaults()
+        let loaded = MqConfig {}.load(path)
+        match loaded {
+            ok(c) => { cfg = c }
+            err(e) => {
+                println("config error: " + e)
+                return 2
+            }
+        }
+
+        println("Aegis MQ " + cfg.host + ":" + str(cfg.port) + " (udp " + str(cfg.udp_port) + ")")
         if cfg.persist {
             println("persistence: " + cfg.db_path)
         }
+
         let net = Net {}
         if net.init() != 0 {
-            println("net init failed")
+            println("network init failed")
             return 1
         }
         let tcp_l = net.listen(cfg.host, cfg.port)
         if tcp_l == null {
-            println("tcp listen failed")
+            println("cannot listen on " + cfg.host + ":" + str(cfg.port))
             return 1
         }
+
         let mut has_tls = false
         let mut tls_l: Handle[TcpListener] = null
         if cfg.tls_cert != "" {
-            tls_l = net.listen_tls(cfg.host, cfg.tls_port, cfg.tls_cert, cfg.tls_key)
-            if tls_l != null {
-                has_tls = true
+            if net.tls_available() {
+                tls_l = net.listen_tls(cfg.host, cfg.tls_port, cfg.tls_cert, cfg.tls_key)
+                if tls_l != null {
+                    has_tls = true
+                } else {
+                    println("TLS listen failed: " + net.tls_last_error())
+                }
+            } else {
+                println("TLS unavailable: " + net.tls_last_error())
             }
         }
-        let srv = Server {}.new(cfg, net, tcp_l, tls_l, has_tls)
+
+        let persist = Persist {}.new(cfg.db_path, cfg.persist)
+        if cfg.persist && !persist.is_enabled() {
+            println("warning: persistence disabled (could not open " + cfg.db_path + ")")
+        }
+
+        let srv = MqServer {}.new(cfg, net, tcp_l, tls_l, has_tls, persist)
         srv.run(net)
         return 0
     }

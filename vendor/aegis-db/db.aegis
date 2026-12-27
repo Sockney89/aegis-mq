@@ -1,0 +1,198 @@
+// db: a driver-injected database abstraction (Go-style). A driver supplies
+// the primitive operations in `DbDriver`; the `Db`/`Rows`/`Stmt` facade adds
+// typed access, error mapping and transactions. Conn/Stmt are phantom handle
+// tags: a C driver types its pointers with them (Handle[Conn], Handle[Stmt]).
+//
+//   let drv = SqliteDriver { }
+//   let conn = drv.open(":memory:")
+//   let db = Db { driver: &DbDriver(drv), conn: conn }
+//   match db.query("SELECT name FROM items") {
+//       ok(rows) => { while rows.next() { println(rows.get_str(0)) } }
+//       err(m) => { println(m) }
+//   }
+//
+// The driver value must outlive every Db/Rows/Stmt made from it: a trait
+// reference points at the driver's storage in the creating frame.
+//
+// Driver contract:
+// - `open` returns null on failure; `prepare` returns null on failure.
+// - `exec`, `bind_*`, `finalize`, `close` return 0 on success, non-zero on
+//   failure.
+// - `step` returns 1 when a row is available, 0 when the statement is done,
+//   and a negative value on failure.
+// - `errmsg` returns the driver's last error text for the connection.
+
+trait DbDriver {
+    fn open(self, dsn: Str) -> Handle[Conn]
+    fn close(self, conn: Handle[Conn]) -> Int
+    fn errmsg(self, conn: Handle[Conn]) -> Str
+    fn exec(self, conn: Handle[Conn], sql: Str) -> Int
+    fn prepare(self, conn: Handle[Conn], sql: Str) -> Handle[Stmt]
+    fn bind_text(self, stmt: Handle[Stmt], i: Int, v: Str) -> Int
+    fn bind_int(self, stmt: Handle[Stmt], i: Int, v: Int) -> Int
+    fn bind_float(self, stmt: Handle[Stmt], i: Int, v: Float) -> Int
+    fn step(self, stmt: Handle[Stmt]) -> Int
+    fn finalize(self, stmt: Handle[Stmt]) -> Int
+    fn col_count(self, stmt: Handle[Stmt]) -> Int
+    fn col_name(self, stmt: Handle[Stmt], i: Int) -> Str
+    fn col_str(self, stmt: Handle[Stmt], i: Int) -> Str
+    fn col_int(self, stmt: Handle[Stmt], i: Int) -> Int
+    fn col_float(self, stmt: Handle[Stmt], i: Int) -> Float
+}
+
+// ---------------------------------------------------------------------------
+// Stmt: one prepared statement. Bind params (1-based), step, read columns,
+// close. `next` combines step + the row check.
+
+struct Stmt {
+    driver: &DbDriver,
+    handle: Handle[Stmt]
+}
+
+impl Stmt {
+    fn bind_text(self, i: Int, v: Str) -> Int {
+        return self.driver.bind_text(self.handle, i, v)
+    }
+
+    fn bind_int(self, i: Int, v: Int) -> Int {
+        return self.driver.bind_int(self.handle, i, v)
+    }
+
+    fn bind_float(self, i: Int, v: Float) -> Int {
+        return self.driver.bind_float(self.handle, i, v)
+    }
+
+    // Raw step: 1 row, 0 done, <0 error.
+    fn step(self) -> Int {
+        return self.driver.step(self.handle)
+    }
+
+    fn next(self) -> Bool {
+        return self.driver.step(self.handle) == 1
+    }
+
+    fn column_count(self) -> Int {
+        return self.driver.col_count(self.handle)
+    }
+
+    fn column_name(self, i: Int) -> Str {
+        return self.driver.col_name(self.handle, i)
+    }
+
+    fn get_str(self, i: Int) -> Str {
+        return self.driver.col_str(self.handle, i)
+    }
+
+    fn get_int(self, i: Int) -> Int {
+        return self.driver.col_int(self.handle, i)
+    }
+
+    fn get_float(self, i: Int) -> Float {
+        return self.driver.col_float(self.handle, i)
+    }
+
+    fn close(self) -> Int {
+        return self.driver.finalize(self.handle)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rows: a statement already stepped by `next`; read columns until next is
+// false, then close.
+
+struct Rows {
+    driver: &DbDriver,
+    handle: Handle[Stmt]
+}
+
+impl Rows {
+    fn next(self) -> Bool {
+        return self.driver.step(self.handle) == 1
+    }
+
+    fn column_count(self) -> Int {
+        return self.driver.col_count(self.handle)
+    }
+
+    fn column_name(self, i: Int) -> Str {
+        return self.driver.col_name(self.handle, i)
+    }
+
+    fn columns(self) -> List[Str] {
+        let mut out: List[Str] = []
+        let n = self.column_count()
+        loop i in 0..n {
+            out.append(self.column_name(i))
+        }
+        return out
+    }
+
+    fn get_str(self, i: Int) -> Str {
+        return self.driver.col_str(self.handle, i)
+    }
+
+    fn get_int(self, i: Int) -> Int {
+        return self.driver.col_int(self.handle, i)
+    }
+
+    fn get_float(self, i: Int) -> Float {
+        return self.driver.col_float(self.handle, i)
+    }
+
+    fn close(self) -> Int {
+        return self.driver.finalize(self.handle)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Db: one connection plus the driver that owns it.
+
+struct Db {
+    driver: &DbDriver,
+    conn: Handle[Conn]
+}
+
+impl Db {
+    fn exec(self, sql: Str) -> Result[Int, Str] {
+        let rc = self.driver.exec(self.conn, sql)
+        if rc != 0 {
+            return err(self.driver.errmsg(self.conn))
+        }
+        return ok(0)
+    }
+
+    fn prepare(self, sql: Str) -> Result[Stmt, Str] {
+        let h = self.driver.prepare(self.conn, sql)
+        if h == null {
+            return err(self.driver.errmsg(self.conn))
+        }
+        return ok(Stmt { driver: self.driver, handle: h })
+    }
+
+    fn query(self, sql: Str) -> Result[Rows, Str] {
+        match self.prepare(sql) {
+            ok(st) => { return ok(Rows { driver: st.driver, handle: st.handle }) }
+            err(m) => { return err(m) }
+        }
+    }
+
+    fn begin(self) -> Result[Int, Str] {
+        return self.exec("BEGIN")
+    }
+
+    fn commit(self) -> Result[Int, Str] {
+        return self.exec("COMMIT")
+    }
+
+    fn rollback(self) -> Result[Int, Str] {
+        return self.exec("ROLLBACK")
+    }
+
+    fn errmsg(self) -> Str {
+        return self.driver.errmsg(self.conn)
+    }
+
+    fn close(self) -> Int {
+        return self.driver.close(self.conn)
+    }
+}

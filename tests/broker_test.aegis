@@ -1,0 +1,93 @@
+// Broker unit suite. Build & run:
+//   aegis src/protocol.aegis src/broker.aegis tests/broker_test.aegis `
+//         --main Tests::main --emit-exe broker_test.exe
+//   ./broker_test.exe
+
+struct Tests {}
+
+impl Tests {
+    fn main(self) -> Int {
+        let t = Test {}
+        let mut passed = 0
+        let mut failed = 0
+        let mut b = Broker {}.new()
+
+        let r1 = b.declare_queue("q", true)
+        let mut declared = false
+        match r1 {
+            ok(m) => { declared = true }
+            err(e) => { }
+        }
+        if t.assert_true(declared, "declare queue") { passed = passed + 1 } else { failed = failed + 1 }
+
+        let p1 = b.publish("", "q", "hello")
+        if t.assert_eq_int(p1.length(), 1, "default exchange routes to queue") { passed = passed + 1 } else { failed = failed + 1 }
+        if t.assert_eq_int(b.queue_depth("q"), 1, "queue depth") { passed = passed + 1 } else { failed = failed + 1 }
+
+        let mut payload = ""
+        let mut tag = 0
+        match b.consume("q") {
+            some(d) => {
+                payload = d.payload
+                tag = d.tag
+            }
+            none => { }
+        }
+        if t.assert_eq_str(payload, "hello", "consume payload") { passed = passed + 1 } else { failed = failed + 1 }
+        if t.assert_eq_int(b.queue_depth("q"), 0, "inflight is not pending") { passed = passed + 1 } else { failed = failed + 1 }
+
+        let nacked = b.nack(tag)
+        if t.assert_true(nacked, "nack") { passed = passed + 1 } else { failed = failed + 1 }
+        if t.assert_eq_int(b.queue_depth("q"), 1, "nack requeues") { passed = passed + 1 } else { failed = failed + 1 }
+
+        let mut tag2 = 0
+        match b.consume("q") {
+            some(d) => { tag2 = d.tag }
+            none => { }
+        }
+        let acked = b.ack(tag2)
+        if t.assert_true(acked, "ack") { passed = passed + 1 } else { failed = failed + 1 }
+        if t.assert_eq_int(b.queue_depth("q"), 0, "ack removes") { passed = passed + 1 } else { failed = failed + 1 }
+
+        // fanout
+        let r2 = b.declare_exchange("fx", MqExchangeKind::Fanout)
+        let r3 = b.declare_queue("a", false)
+        let r4 = b.declare_queue("b", false)
+        let r5 = b.bind("a", "fx", "ignored")
+        let r6 = b.bind("b", "fx", "ignored")
+        let p2 = b.publish("fx", "anything", "fan")
+        if t.assert_eq_int(p2.length(), 2, "fanout reaches both queues") { passed = passed + 1 } else { failed = failed + 1 }
+
+        // topic
+        let r7 = b.declare_exchange("tp", MqExchangeKind::Topic)
+        let r8 = b.declare_queue("orders", false)
+        let r9 = b.bind("orders", "tp", "order.*")
+        let p3 = b.publish("tp", "order.created", "one")
+        let p4 = b.publish("tp", "user.created", "two")
+        let p5 = b.publish("tp", "order.paid", "three")
+        if t.assert_eq_int(p3.length(), 1, "topic match") { passed = passed + 1 } else { failed = failed + 1 }
+        if t.assert_eq_int(p4.length(), 0, "topic miss") { passed = passed + 1 } else { failed = failed + 1 }
+        if t.assert_eq_int(p5.length(), 1, "topic match again") { passed = passed + 1 } else { failed = failed + 1 }
+
+        // hash wildcard
+        let r10 = b.bind("orders", "tp", "order.#")
+        let p6 = b.publish("tp", "order.a.b.c", "deep")
+        if t.assert_eq_int(p6.length(), 1, "# matches many segments") { passed = passed + 1 } else { failed = failed + 1 }
+
+        let del = b.delete_queue("q")
+        let mut deleted = false
+        match del {
+            ok(m) => { deleted = true }
+            err(e) => { }
+        }
+        if t.assert_true(deleted, "delete queue") { passed = passed + 1 } else { failed = failed + 1 }
+        if t.assert_true(!b.has_queue("q"), "queue gone") { passed = passed + 1 } else { failed = failed + 1 }
+
+        let st = b.stats()
+        if t.assert_true(st.queues >= 3, "stats queues") { passed = passed + 1 } else { failed = failed + 1 }
+
+        t.run("broker", failed == 0)
+        t.summary(passed, failed)
+        return failed
+    }
+}

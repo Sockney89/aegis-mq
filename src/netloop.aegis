@@ -1,339 +1,623 @@
-struct Client {
-    mut conn: Handle[TcpConn],
-    mut buf: Str,
-    mut outbuf: Str,
-    mut id: Str,
-    mut subscribed: Str,
-    mut mode: Int,
-    mut closed: Bool,
-    mut is_tls: Bool,
-    mut empty_reads: Int,
-}
+// The broker server: non-blocking accept/read/write loop over net.poll, the
+// MQ/2 line protocol, the HTTP management API and the WebSocket JSON API.
 
-struct Server {
+struct MqServer {
     mut broker: Broker,
-    mut persist: Persist,
+    mut db_conn: Handle[Conn],
+    mut db_enabled: Bool,
     mut host: Str,
     mut port: Int,
     mut udp_port: Int,
-    mut clients: List[Client],
+    mut clients: Map[Int, MqSession],
     mut next_client: Int,
     mut tcp_listener: Handle[TcpListener],
     mut tls_listener: Handle[TcpListener],
     mut has_tls: Bool,
     mut udp_sock: Handle[UdpSocket],
     mut running: Bool,
+    mut max_clients: Int,
+    mut started_ms: Int,
+    mut log: Log,
+    mut api: MqHttpApi,
 }
 
-impl Server {
-    fn new(self, cfg: Config, net: Net, tcp_l: Handle[TcpListener], tls_l: Handle[TcpListener], has_tls: Bool) -> Server {
+impl MqServer {
+    fn new(self, cfg: MqConfig, net: Net, tcp_l: Handle[TcpListener], tls_l: Handle[TcpListener], has_tls: Bool, persist: Persist) -> MqServer {
         let udp_s = net.udp_socket()
-        net.udp_bind(udp_s, cfg.host, cfg.udp_port)
-        net.udp_set_nonblocking(udp_s, true)
-        let mut persist = Persist { db: null, enabled: false }
-        if cfg.persist {
-            persist = Persist {}.new(cfg.db_path)
-        }
-        let mut broker = Broker { queues: {}, exchanges: {}, next_msg: 1, next_tag: 1 }
+        let bound = net.udp_bind(udp_s, cfg.host, cfg.udp_port)
+        let nonblock = net.udp_set_nonblocking(udp_s, true)
+
+        let mut broker = Broker {}.new()
         if persist.is_enabled() {
-            let qnames = persist.load_queue_names()
-            let mut i = 0
-            while i < qnames.length() {
-                let qn = qnames[i]
-                broker.declare_queue(qn, true)
-                let msgs = persist.load_messages(qn)
-                let mut j = 0
-                while j < msgs.length() {
-                    broker.publish("", qn, msgs[j])
-                    j = j + 1
-                }
-                i = i + 1
+            let queues = persist.load_queues()
+            loop q in queues {
+                let r = broker.declare_queue(q.name, q.durable)
+            }
+            let exchanges = persist.load_exchanges()
+            loop e in exchanges {
+                let r = broker.declare_exchange(e.name, MqProtocol {}.kind(e.kind))
+            }
+            let bindings = persist.load_bindings()
+            loop b in bindings {
+                let r = broker.bind(b.queue, b.exchange, b.key)
+            }
+            let messages = persist.load_messages()
+            loop m in messages {
+                broker.restore(m.queue, m.id, m.payload)
             }
         }
-        broker.declare_exchange("amq.direct", "direct")
-        broker.declare_exchange("amq.fanout", "fanout")
-        broker.declare_exchange("amq.topic", "topic")
-        broker.declare_queue("default", false)
-        broker.bind("default", "amq.direct", "default")
-        let srv = Server {
+
+        let r1 = broker.declare_exchange("amq.direct", MqExchangeKind::Direct)
+        let r2 = broker.declare_exchange("amq.fanout", MqExchangeKind::Fanout)
+        let r3 = broker.declare_exchange("amq.topic", MqExchangeKind::Topic)
+        let r4 = broker.declare_queue("default", false)
+        let r5 = broker.bind("default", "amq.direct", "default")
+
+        let mut log = Log {}.new()
+        log.set_level(cfg.log_level)
+
+        return MqServer {
             broker: broker,
-            persist: persist,
+            db_conn: persist.conn,
+            db_enabled: persist.enabled,
             host: cfg.host,
             port: cfg.port,
             udp_port: cfg.udp_port,
-            clients: [],
+            clients: {},
             next_client: 1,
             tcp_listener: tcp_l,
             tls_listener: tls_l,
             has_tls: has_tls,
             udp_sock: udp_s,
             running: true,
+            max_clients: cfg.max_clients,
+            started_ms: now_ms(),
+            log: log,
+            api: MqHttpApi {},
         }
-        return srv
     }
 
-    fn add_client(mut self, conn: Handle[TcpConn], tls: Bool) {
-        let id = "c" + str(self.next_client)
+    fn persist(self) -> Persist {
+        return Persist { conn: self.db_conn, enabled: self.db_enabled }
+    }
+
+    fn run(mut self, net: Net) {
+        let lnb = net.listener_set_nonblocking(self.tcp_listener, true)
+        if self.has_tls {
+            let tlnb = net.listener_set_nonblocking(self.tls_listener, true)
+        }
+        self.log.info("event loop started")
+        while self.running {
+            self.accept_all(net)
+            self.pump_udp(net)
+            self.read_clients(net)
+            self.deliver_all()
+            self.flush_clients(net)
+            self.reap_clients(net)
+            sleep(5)
+        }
+        self.shutdown(net)
+    }
+
+    fn shutdown(mut self, net: Net) {
+        let ids = self.clients.keys()
+        loop id in ids {
+            let s = self.clients[id]
+            net.close_conn(s.conn)
+            let removed = self.clients.remove(id)
+        }
+        net.close_listener(self.tcp_listener)
+        if self.has_tls {
+            net.close_listener(self.tls_listener)
+        }
+        net.udp_close(self.udp_sock)
+        let closed = self.persist().close()
+        self.log.info("shutdown complete")
+    }
+
+    fn accept_all(mut self, net: Net) {
+        loop {
+            let c = net.accept(self.tcp_listener)
+            if c == null {
+                break
+            }
+            self.add_client(net, c)
+        }
+        if self.has_tls {
+            loop {
+                let c = net.accept(self.tls_listener)
+                if c == null {
+                    break
+                }
+                self.add_client(net, c)
+            }
+        }
+    }
+
+    fn add_client(mut self, net: Net, conn: Handle[TcpConn]) {
+        if self.clients.length() >= self.max_clients {
+            net.close_conn(conn)
+            self.log.warn("client limit reached")
+            return
+        }
+        let nb = net.set_nonblocking(conn, true)
+        let id = self.next_client
         self.next_client = self.next_client + 1
-        let c = Client { conn: conn, buf: "", outbuf: "", id: id, subscribed: "", mode: 0, closed: false, is_tls: tls, empty_reads: 0 }
-        self.clients.append(c)
-        println("accepted client " + id)
+        self.clients.insert(id, MqSession {}.new(conn, id))
+        self.log.info("accepted client " + str(id))
     }
 
-    fn handle_udp(self, pkt: UdpPacket) {
-        let net = Net {}
-        let reply = "AEGIS-MQ " + self.host + " " + str(self.port)
-        net.udp_sendto(self.udp_sock, reply, pkt.host, pkt.port)
+    fn pump_udp(mut self, net: Net) {
+        loop {
+            let pkt = net.udp_recvfrom(self.udp_sock, 1024)
+            if pkt.data == "" {
+                break
+            }
+            let reply = "AEGIS-MQ " + self.host + " " + str(self.port)
+            let sent = net.udp_sendto(self.udp_sock, reply, pkt.host, pkt.port)
+        }
     }
 
-    fn handle_http(self, req: Request) -> Response {
+    fn read_clients(mut self, net: Net) {
+        let ids = self.clients.keys()
+        let mut i = 0
+        while i < ids.length() {
+            let id = ids[i]
+            let mut s = self.clients[id]
+            let readable = net.poll(s.conn, 1, 0)
+            if readable > 0 {
+                if s.is_ws() {
+                    let frame = Http {}.ws_recv(s.conn, 4096)
+                    if frame != "" {
+                        s = self.handle_ws(s, frame)
+                    } else {
+                        let n = Http {}.ws_close(s.conn, 1000)
+                        s.mode = MQ_MODE_CLOSED
+                    }
+                } else {
+                    let chunk = net.recv(s.conn, 4096)
+                    if chunk == "" {
+                        s.mode = MQ_MODE_CLOSED
+                    } else {
+                        s.buf = s.buf + chunk
+                        if s.buf.length() > 1048576 {
+                            s.mode = MQ_MODE_CLOSED
+                        } else {
+                            s = self.process(s)
+                        }
+                    }
+                }
+            }
+            self.clients.insert(id, s)
+            i = i + 1
+        }
+    }
+
+    fn process(mut self, s: MqSession) -> MqSession {
+        let mut sess = s
+        if sess.mode == MQ_MODE_HANDSHAKE {
+            if sess.buf.index_of("\r\n\r\n") >= 0 {
+                let http = Http {}
+                let req = http.parse_request(sess.buf)
+                if http.is_valid(req) {
+                    if http.ws_is_upgrade(req) {
+                        let resp = http.ws_upgrade_response(req)
+                        sess.push(http.response_text(resp))
+                        sess.mode = MQ_MODE_WS
+                        sess.buf = ""
+                    } else {
+                        let resp = self.handle_http(req)
+                        sess.push(http.response_text(resp))
+                        sess.closing = true
+                        sess.buf = ""
+                    }
+                } else {
+                    sess.mode = MQ_MODE_LINE
+                }
+            } else if sess.buf.index_of("\n") >= 0 {
+                sess.mode = MQ_MODE_LINE
+            }
+        }
+        if sess.mode == MQ_MODE_LINE {
+            loop {
+                match sess.take_line() {
+                    some(line) => {
+                        if line != "" {
+                            let cmd = MqProtocol {}.parse(line)
+                            sess = self.handle_command(sess, cmd)
+                        }
+                    }
+                    none => { break }
+                }
+                if sess.closing {
+                    break
+                }
+            }
+        }
+        return sess
+    }
+
+    fn handle_command(mut self, s: MqSession, cmd: MqCommand) -> MqSession {
+        let mut sess = s
+        match cmd {
+            MqCommand::Hello(v) => {
+                sess.push("+OK AEGIS-MQ/2\n")
+            }
+            MqCommand::Connect(name) => {
+                sess.name = name
+                sess.push("+OK " + name + " mq=2\n")
+            }
+            MqCommand::DeclareQueue(name, durable) => {
+                if name == "" {
+                    sess.push("-ERR missing queue name\n")
+                } else {
+                    match self.broker.declare_queue(name, durable) {
+                        ok(m) => {
+                            if durable {
+                                let rc = self.persist().save_queue(name, true)
+                            }
+                            sess.push("+OK " + m + "\n")
+                        }
+                        err(e) => { sess.push("-ERR " + e + "\n") }
+                    }
+                }
+            }
+            MqCommand::DeclareExchange(name, kind) => {
+                if name == "" {
+                    sess.push("-ERR missing exchange name\n")
+                } else {
+                    match self.broker.declare_exchange(name, kind) {
+                        ok(m) => {
+                            let rc = self.persist().save_exchange(name, MqProtocol {}.kind_name(kind))
+                            sess.push("+OK " + m + "\n")
+                        }
+                        err(e) => { sess.push("-ERR " + e + "\n") }
+                    }
+                }
+            }
+            MqCommand::Bind(queue, exchange, key) => {
+                match self.broker.bind(queue, exchange, key) {
+                    ok(m) => {
+                        if exchange != "" {
+                            let rc = self.persist().save_binding(exchange, queue, key)
+                        }
+                        sess.push("+OK " + m + "\n")
+                    }
+                    err(e) => { sess.push("-ERR " + e + "\n") }
+                }
+            }
+            MqCommand::Publish(exchange, key, payload) => {
+                let published = self.broker.publish(exchange, key, payload)
+                self.save_published(published)
+                sess.push("+OK published " + str(published.length()) + "\n")
+            }
+            MqCommand::Subscribe(queue) => {
+                if !self.broker.has_queue(queue) {
+                    sess.push("-ERR unknown queue\n")
+                } else {
+                    sess.subscribed = queue
+                    sess.push("+OK subscribed " + queue + "\n")
+                }
+            }
+            MqCommand::Consume(queue) => {
+                match self.broker.consume(queue) {
+                    some(d) => {
+                        let rc = self.persist().mark_delivered(d.id)
+                        sess.inflight.append(d.tag)
+                        sess.push("+MSG " + str(d.tag) + " " + d.payload + "\n")
+                    }
+                    none => { sess.push("+EMPTY\n") }
+                }
+            }
+            MqCommand::Ack(tag) => {
+                if tag <= 0 {
+                    sess.push("-ERR bad tag\n")
+                } else {
+                    let acked = self.broker.ack(tag)
+                    if acked {
+                        let rc = self.persist().mark_acked(tag)
+                        sess.release_tag(tag)
+                        sess.push("+OK acked\n")
+                    } else {
+                        sess.push("-ERR unknown tag\n")
+                    }
+                }
+            }
+            MqCommand::Nack(tag) => {
+                if tag <= 0 {
+                    sess.push("-ERR bad tag\n")
+                } else {
+                    let nacked = self.broker.nack(tag)
+                    if nacked {
+                        let rc = self.persist().mark_nacked(tag)
+                        sess.release_tag(tag)
+                        sess.push("+OK requeued\n")
+                    } else {
+                        sess.push("-ERR unknown tag\n")
+                    }
+                }
+            }
+            MqCommand::DeleteQueue(name) => {
+                match self.broker.delete_queue(name) {
+                    ok(m) => {
+                        let rc = self.persist().delete_queue(name)
+                        sess.push("+OK " + m + "\n")
+                    }
+                    err(e) => { sess.push("-ERR " + e + "\n") }
+                }
+            }
+            MqCommand::ListQueues => {
+                let ks = self.broker.list_queues()
+                sess.push("+QUEUES " + ks.join(",") + "\n")
+            }
+            MqCommand::Stats => {
+                let st = self.broker.stats()
+                sess.push("+STATS queues=" + str(st.queues) + " pending=" + str(st.pending) + " inflight=" + str(st.inflight) + " exchanges=" + str(st.exchanges) + " bindings=" + str(st.bindings) + " delivered=" + str(st.delivered) + "\n")
+            }
+            MqCommand::Ping => {
+                sess.push("+PONG\n")
+            }
+            MqCommand::Quit => {
+                sess.push("+BYE\n")
+                sess.closing = true
+            }
+            MqCommand::Unknown(raw) => {
+                sess.push("-ERR unknown command\n")
+            }
+        }
+        return sess
+    }
+
+    fn save_published(mut self, published: List[MqPublished]) {
+        loop p in published {
+            if self.broker.has_queue(p.queue) {
+                let q = self.broker.queues[p.queue]
+                if q.durable {
+                    let rc = self.persist().save_message(p.id, p.queue, p.payload)
+                }
+            }
+        }
+    }
+
+    fn deliver_all(mut self) {
+        let ids = self.clients.keys()
+        let mut i = 0
+        while i < ids.length() {
+            let id = ids[i]
+            let mut s = self.clients[id]
+            if s.subscribed != "" {
+                loop {
+                    let d = self.broker.consume(s.subscribed)
+                    match d {
+                        some(del) => {
+                            let rc = self.persist().mark_delivered(del.id)
+                            s.inflight.append(del.tag)
+                            if s.is_ws() {
+                                let frame = self.api.delivery_json(del.queue, del.tag, del.payload)
+                                let sent = Http {}.ws_send(s.conn, frame)
+                            } else {
+                                s.push(">DELIVER " + del.queue + " " + str(del.tag) + " " + del.payload + "\n")
+                            }
+                        }
+                        none => { break }
+                    }
+                }
+            }
+            self.clients.insert(id, s)
+            i = i + 1
+        }
+    }
+
+    fn flush_clients(mut self, net: Net) {
+        let ids = self.clients.keys()
+        let mut i = 0
+        while i < ids.length() {
+            let id = ids[i]
+            let mut s = self.clients[id]
+            if s.out != "" {
+                let writable = net.poll(s.conn, 2, 0)
+                if writable > 0 {
+                    let n = net.send(s.conn, s.out)
+                    if n > 0 {
+                        if n >= s.out.length() {
+                            s.out = ""
+                        } else {
+                            s.out = s.out.substring(n, s.out.length())
+                        }
+                    } else if n < 0 {
+                        s.mode = MQ_MODE_CLOSED
+                    }
+                }
+            }
+            if s.closing && s.out == "" {
+                s.mode = MQ_MODE_CLOSED
+            }
+            self.clients.insert(id, s)
+            i = i + 1
+        }
+    }
+
+    fn reap_clients(mut self, net: Net) {
+        let ids = self.clients.keys()
+        let mut i = 0
+        while i < ids.length() {
+            let id = ids[i]
+            let s = self.clients[id]
+            if s.is_closed() {
+                loop tag in s.inflight {
+                    let nacked = self.broker.nack(tag)
+                    if nacked {
+                        let rc = self.persist().mark_nacked(tag)
+                    }
+                }
+                net.close_conn(s.conn)
+                let removed = self.clients.remove(id)
+                self.log.info("client " + str(id) + " closed")
+            }
+            i = i + 1
+        }
+    }
+
+    fn handle_http(mut self, req: Request) -> Response {
         let http = Http {}
+        if req.path == "/" {
+            return http.respond_ok("Aegis MQ - HTTP API: /health /queues /exchanges /bindings /stats /metrics; POST /publish; DELETE /queues/\{name\}; WS /ws")
+        }
         if req.path == "/health" {
             return http.respond_ok("ok")
         }
         if req.path == "/queues" {
-            let ks = self.broker.list_queues()
-            let mut body = "["
-            let mut i = 0
-            while i < ks.length() {
-                if i > 0 { body = body + "," }
-                body = body + "\"" + ks[i] + "\""
-                i = i + 1
-            }
-            body = body + "]"
-            return http.respond_json(body)
+            return http.respond_json(self.api.queues_json(self.broker))
+        }
+        if req.path == "/exchanges" {
+            return http.respond_json(self.api.exchanges_json(self.broker))
+        }
+        if req.path == "/bindings" {
+            return http.respond_json(self.api.bindings_json(self.broker))
         }
         if req.path == "/stats" {
-            let ks = self.broker.list_queues()
-            let mut total = 0
-            let mut i = 0
-            while i < ks.length() {
-                total = total + self.broker.queue_depth(ks[i])
-                i = i + 1
+            return http.respond_json(self.api.stats_json(self.broker.stats()))
+        }
+        if req.path == "/metrics" {
+            let uptime = now_ms() - self.started_ms
+            return http.respond_json(self.api.metrics_json(self.broker.stats(), self.clients.length(), uptime))
+        }
+        if req.path == "/shutdown" && req.method == "POST" {
+            self.running = false
+            return http.respond_ok("shutting down")
+        }
+        if req.path == "/publish" && req.method == "POST" {
+            let jp = JsonParser {}
+            match jp.parse(req.body) {
+                ok(j) => {
+                    let exchange = jp.opt_str(j, "exchange")
+                    let key = jp.opt_str(j, "routing_key")
+                    let payload = jp.opt_str(j, "payload")
+                    let published = self.broker.publish(exchange, key, payload)
+                    self.save_published(published)
+                    return http.respond_json(self.api.reply_json(true, "published " + str(published.length())))
+                }
+                err(e) => {
+                    return http.respond_status(400, e)
+                }
             }
-            return http.respond_json(`{"queues":` + str(ks.length()) + `,"pending":` + str(total) + `}`)
+        }
+        if req.method == "DELETE" && req.path.starts_with("/queues/") {
+            let name = req.path.substring(8, req.path.length())
+            match self.broker.delete_queue(name) {
+                ok(m) => {
+                    let rc = self.persist().delete_queue(name)
+                    return http.respond_json(self.api.reply_json(true, m))
+                }
+                err(e) => {
+                    return http.respond_status(404, e)
+                }
+            }
         }
         return http.respond_404()
     }
 
-    fn handle_connection(mut self, net: Net, conn: Handle[TcpConn]) {
-        net.set_timeout(conn, 50, 50)
-        println("accepted client")
+    fn handle_ws(mut self, s: MqSession, text: Str) -> MqSession {
+        let mut sess = s
+        let jp = JsonParser {}
         let http = Http {}
-        let mut buf = ""
-        let mut outbuf = ""
-        let mut mode = 0
-        let mut closed = false
-        let mut empty_reads = 0
-        while !closed {
-            let chunk = net.recv(conn, 4096)
-            if chunk != "" {
-                empty_reads = 0
-                if mode == 0 {
-                    buf = buf + chunk
-                    if buf.index_of("\r\n\r\n") >= 0 {
-                        let req = http.parse_request(buf)
-                        if http.is_valid(req) && http.ws_is_upgrade(req) {
-                            let resp = http.ws_upgrade_response(req)
-                            net.send(conn, http.response_text(resp))
-                            mode = 2
-                            buf = ""
-                        } else if http.is_valid(req) {
-                            let resp = self.handle_http(req)
-                            net.send(conn, http.response_text(resp))
-                            closed = true
-                            buf = ""
-                        } else {
-                            mode = 1
-                        }
-                    } else if buf.index_of("\n") >= 0 {
-                        mode = 1
-                    }
-                } else if mode == 1 {
-                    buf = buf + chunk
-                }
+        match jp.parse(text) {
+            ok(j) => {
+                let action = jp.opt_str(j, "action")
+                if action == "publish" {
+                    let exchange = jp.opt_str(j, "exchange")
+                    let key = jp.opt_str(j, "routing_key")
+                    let payload = jp.opt_str(j, "payload")
+                    let published = self.broker.publish(exchange, key, payload)
+                    self.save_published(published)
+                    let reply = self.api.reply_json(true, "published " + str(published.length()))
+                    let sent = http.ws_send(sess.conn, reply)
+                } else if action == "subscribe" {
+                    let queue = jp.opt_str(j, "queue")
+                    if self.broker.has_queue(queue) {
+                        sess.subscribed = queue
+                        let reply = self.api.reply_json(true, "subscribed " + queue)
+                        let sent = http.ws_send(sess.conn, reply)
                     } else {
-                        empty_reads = empty_reads + 1
-                        if empty_reads > 1000 {
-                            closed = true
+                        let reply = self.api.reply_json(false, "unknown queue")
+                        let sent = http.ws_send(sess.conn, reply)
+                    }
+                } else if action == "ack" {
+                    let mut tag = 0
+                    match jp.req_int(j, "tag") {
+                        ok(v) => { tag = v }
+                        err(e) => { }
+                    }
+                    let mut acked = false
+                    if tag > 0 {
+                        acked = self.broker.ack(tag)
+                        if acked {
+                            let rc = self.persist().mark_acked(tag)
+                            sess.release_tag(tag)
                         }
                     }
-            if mode == 1 {
-                while buf.index_of("\n") >= 0 {
-                    let idx = buf.index_of("\n")
-                    let line = buf.substring(0, idx)
-                    buf = buf.substring(idx + 1, buf.length())
-                    let parts = line.trim().split(" ")
-                    if parts.length() > 0 {
-                        let cmd = parts[0]
-                        if cmd == "CONNECT" {
-                            let mut cid = "anon"
-                            if parts.length() >= 2 { cid = parts[1] }
-                            net.send(conn, "OK " + cid + "\n")
-                        } else if cmd == "DECLARE_QUEUE" {
-                            let name = parts[1]
-                            let mut durable = false
-                            if parts.length() >= 3 {
-                                if parts[2] == "durable" || parts[2] == "true" { durable = true }
-                            }
-                            let r = self.broker.declare_queue(name, durable)
-                            if durable && self.persist.is_enabled() {
-                                self.persist.save_queue(name, durable)
-                            }
-                            net.send(conn, r + "\n")
-                        } else if cmd == "DECLARE_EXCHANGE" {
-                            let name = parts[1]
-                            let kind = parts[2]
-                            let r = self.broker.declare_exchange(name, kind)
-                            if self.persist.is_enabled() {
-                                self.persist.save_exchange(name, kind)
-                            }
-                            net.send(conn, r + "\n")
-                        } else if cmd == "BIND" {
-                            let q = parts[1]
-                            let ex = parts[2]
-                            let key = parts[3]
-                            let r = self.broker.bind(q, ex, key)
-                            if self.persist.is_enabled() {
-                                self.persist.save_binding(ex, q, key)
-                            }
-                            net.send(conn, r + "\n")
-                        } else if cmd == "PUBLISH" {
-                            // PUBLISH <queue-or-exchange:routing_key> <payload...>
-                            let target = parts[1]
-                            let mut ex = ""
-                            let mut key = target
-                            if target.index_of(":") >= 0 {
-                                let tparts = target.split(":")
-                                ex = tparts[0]
-                                key = tparts[1]
-                            }
-                            let mut payload = ""
-                            if parts.length() >= 3 {
-                                let rest = parts.slice(2, parts.length())
-                                payload = rest.join(" ")
-                            }
-                            let targets = self.broker.route(ex, key)
-                            if self.persist.is_enabled() {
-                                let mut ti = 0
-                                while ti < targets.length() {
-                                    let qn = targets[ti]
-                                    let mut durable = false
-                                    if self.broker.has_queue(qn) {
-                                        let q = self.broker.queues[qn]
-                                        durable = q.durable
-                                    }
-                                    if durable {
-                                        self.persist.save_message(qn, payload)
-                                    }
-                                    ti = ti + 1
-                                }
-                            }
-                            let n = self.broker.publish(ex, key, payload)
-                            net.send(conn, "OK published " + str(n) + "\n")
-                        } else if cmd == "SUBSCRIBE" {
-                            net.send(conn, "OK subscribed " + parts[1] + "\n")
-                            let mut pending = self.broker.consume(parts[1])
-                            while pending != "" {
-                                net.send(conn, "DELIVER " + parts[1] + " " + pending + "\n")
-                                pending = self.broker.consume(parts[1])
-                            }
-                        } else if cmd == "CONSUME" {
-                            let res = self.broker.consume(parts[1])
-                            if res == "" {
-                                net.send(conn, "EMPTY\n")
-                            } else {
-                                net.send(conn, "MESSAGE " + res + "\n")
-                            }
-                        } else if cmd == "ACK" {
-                            let tag = parts[1].to_int()
-                            match tag {
-                                ok(v) => {
-                                    let okk = self.broker.ack(v)
-                                    if okk && self.persist.is_enabled() {
-                                        self.persist.mark_acked(v)
-                                    }
-                                    if okk { net.send(conn, "OK\n") } else { net.send(conn, "ERR unknown tag\n") }
-                                }
-                                err(e) => { net.send(conn, "ERR bad tag\n") }
-                            }
-                        } else if cmd == "NACK" {
-                            let tag = parts[1].to_int()
-                            match tag {
-                                ok(v) => {
-                                    let okk = self.broker.nack(v)
-                                    if okk && self.persist.is_enabled() {
-                                        self.persist.mark_nacked(v)
-                                    }
-                                    if okk { net.send(conn, "OK\n") } else { net.send(conn, "ERR unknown tag\n") }
-                                }
-                                err(e) => { net.send(conn, "ERR bad tag\n") }
-                            }
-                        } else if cmd == "DELETE_QUEUE" {
-                            let r = self.broker.delete_queue(parts[1])
-                            net.send(conn, r + "\n")
-                        } else if cmd == "LIST_QUEUES" {
-                            let ks = self.broker.list_queues()
-                            net.send(conn, "QUEUES " + ks.join(",") + "\n")
-                        } else if cmd == "PING" {
-                            net.send(conn, "PONG\n")
-                        } else if cmd == "QUIT" || cmd == "EXIT" || cmd == "exit" || cmd == "quit" {
-                            closed = true
-                        } else {
-                            net.send(conn, "ERR unknown command\n")
+                    let reply = self.api.reply_json(acked, "ack")
+                    let sent = http.ws_send(sess.conn, reply)
+                } else if action == "nack" {
+                    let mut tag = 0
+                    match jp.req_int(j, "tag") {
+                        ok(v) => { tag = v }
+                        err(e) => { }
+                    }
+                    let mut nacked = false
+                    if tag > 0 {
+                        nacked = self.broker.nack(tag)
+                        if nacked {
+                            let rc = self.persist().mark_nacked(tag)
+                            sess.release_tag(tag)
                         }
                     }
-                }
-            }
-            if mode == 2 {
-                let w = http.ws_recv(conn, 4096)
-                if w != "" {
-                    net.send(conn, "OK\n")
-                }
-            }
-            if outbuf != "" {
-                let n = net.send(conn, outbuf)
-                if n > 0 {
-                    if n >= outbuf.length() {
-                        outbuf = ""
+                    let reply = self.api.reply_json(nacked, "nack")
+                    let sent = http.ws_send(sess.conn, reply)
+                } else if action == "declare_queue" {
+                    let queue = jp.opt_str(j, "queue")
+                    let mut durable = false
+                    match jp.req_bool(j, "durable") {
+                        ok(v) => { durable = v }
+                        err(e) => { }
+                    }
+                    if queue == "" {
+                        let reply = self.api.reply_json(false, "missing queue")
+                        let sent = http.ws_send(sess.conn, reply)
                     } else {
-                        outbuf = outbuf.substring(n, outbuf.length())
+                        match self.broker.declare_queue(queue, durable) {
+                            ok(m) => {
+                                if durable {
+                                    let rc = self.persist().save_queue(queue, true)
+                                }
+                                let reply = self.api.reply_json(true, m)
+                                let sent = http.ws_send(sess.conn, reply)
+                            }
+                            err(e) => {
+                                let reply = self.api.reply_json(false, e)
+                                let sent = http.ws_send(sess.conn, reply)
+                            }
+                        }
                     }
-                } else if n < 0 {
-                    closed = true
+                } else if action == "list_queues" {
+                    let body = self.api.queues_json(self.broker)
+                    let sent = http.ws_send(sess.conn, body)
+                } else if action == "stats" {
+                    let body = self.api.stats_json(self.broker.stats())
+                    let sent = http.ws_send(sess.conn, body)
+                } else if action == "ping" {
+                    let reply = self.api.reply_json(true, "pong")
+                    let sent = http.ws_send(sess.conn, reply)
+                } else {
+                    let reply = self.api.reply_json(false, "unknown action")
+                    let sent = http.ws_send(sess.conn, reply)
                 }
             }
-            let time = Time {}
-            time.sleep_ms(10)
+            err(e) => {
+                let reply = self.api.reply_json(false, e)
+                let sent = http.ws_send(sess.conn, reply)
+            }
         }
-        net.close_conn(conn)
-        println("connection closed")
-    }
-
-    fn run(mut self, net: Net) {
-        let l = self.tcp_listener
-        net.listener_set_timeout(l, 100, 100)
-        loop {
-            if !self.running { break }
-            // udp discovery
-            let pkt = net.udp_recvfrom(self.udp_sock, 1024)
-            if pkt.data != "" {
-                self.handle_udp(pkt)
-            }
-            // accept tcp
-            let conn = net.accept(l)
-            if conn != null {
-                self.handle_connection(net, conn)
-            }
-            // accept tls
-            if self.has_tls {
-                let conn2 = net.accept(self.tls_listener)
-                if conn2 != null {
-                    self.handle_connection(net, conn2)
-                }
-            }
-            let time = Time {}
-            time.sleep_ms(10)
-        }
+        return sess
     }
 }
