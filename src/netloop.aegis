@@ -150,12 +150,16 @@ impl MqServer {
     fn pump_udp(mut self, net: Net) {
         loop {
             let pkt = net.udp_recvfrom(self.udp_sock, 1024)
-            if pkt.data == "" {
+            if pkt.host == "" {
                 break
             }
             let reply = "AEGIS-MQ " + self.host + " " + str(self.port)
             let sent = net.udp_sendto(self.udp_sock, reply, pkt.host, pkt.port)
         }
+    }
+
+    fn looks_like_http(self, text: Str) -> Bool {
+        return text.starts_with("GET ") || text.starts_with("POST ") || text.starts_with("PUT ") || text.starts_with("DELETE ") || text.starts_with("HEAD ") || text.starts_with("OPTIONS ")
     }
 
     fn read_clients(mut self, net: Net) {
@@ -167,17 +171,45 @@ impl MqServer {
             let readable = net.poll(s.conn, 1, 0)
             if readable > 0 {
                 if s.is_ws() {
-                    let frame = Http {}.ws_recv(s.conn, 4096)
-                    if frame != "" {
-                        s = self.handle_ws(s, frame)
-                    } else {
-                        let n = Http {}.ws_close(s.conn, 1000)
-                        s.mode = MQ_MODE_CLOSED
+                    let frame = Ws {}.recv_frame(s.conn, MQ_MAX_FRAME)
+                    match frame.opcode {
+                        0 => {
+                            if frame.payload != "" {
+                                s.empty_reads = 0
+                                s = self.handle_ws(s, frame.payload)
+                            } else {
+                                // A reset peer (or an unsupported fragmented
+                                // message) surfaces as empty reads.
+                                s.empty_reads = s.empty_reads + 1
+                                if s.empty_reads > 4 {
+                                    s.mode = MQ_MODE_CLOSED
+                                }
+                            }
+                        }
+                        1 => { s.empty_reads = 0 }
+                        2 => {
+                            let n = Ws {}.close(s.conn, 1000)
+                            s.mode = MQ_MODE_CLOSED
+                        }
+                        3 => {
+                            s.empty_reads = 0
+                            let n = Ws {}.pong(s.conn, frame.payload)
+                        }
+                        4 => { s.empty_reads = 0 }
+                        _ => { }
                     }
                 } else {
                     let chunk = net.recv(s.conn, 4096)
                     if chunk == "" {
-                        s.mode = MQ_MODE_CLOSED
+                        let can_finish = (s.mode == MQ_MODE_LINE || s.mode == MQ_MODE_HANDSHAKE) && s.buf != ""
+                        if can_finish && !self.looks_like_http(s.buf) {
+                            // EOF after a command that never got its newline.
+                            s.buf = s.buf + "\n"
+                            s = self.process(s)
+                            s.closing = true
+                        } else {
+                            s.mode = MQ_MODE_CLOSED
+                        }
                     } else {
                         s.buf = s.buf + chunk
                         if s.buf.length() > 1048576 {
@@ -198,23 +230,40 @@ impl MqServer {
         if sess.mode == MQ_MODE_HANDSHAKE {
             if sess.buf.index_of("\r\n\r\n") >= 0 {
                 let http = Http {}
-                let req = http.parse_request(sess.buf)
-                if http.is_valid(req) {
-                    if http.ws_is_upgrade(req) {
-                        let resp = http.ws_upgrade_response(req)
-                        sess.push(http.response_text(resp))
-                        sess.mode = MQ_MODE_WS
-                        sess.buf = ""
-                    } else {
-                        let resp = self.handle_http(req)
+                let head_end = sess.buf.index_of("\r\n\r\n")
+                let is_http = self.looks_like_http(sess.buf)
+                if is_http && head_end > 16384 {
+                    let resp = http.respond_status(431, "request header too large")
+                    sess.push(http.response_text(resp))
+                    sess.closing = true
+                    sess.buf = ""
+                } else {
+                    let req = http.parse_request(sess.buf)
+                    if http.is_valid(req) {
+                        if http.ws_is_upgrade(req) {
+                            let resp = http.ws_upgrade_response(req)
+                            sess.push(http.response_text(resp))
+                            sess.mode = MQ_MODE_WS
+                            sess.buf = ""
+                        } else {
+                            let mut resp = self.handle_http(req)
+                            if req.method == "HEAD" {
+                                resp = Response { status: resp.status, headers: resp.headers, body: "" }
+                            }
+                            sess.push(http.response_text(resp))
+                            sess.closing = true
+                            sess.buf = ""
+                        }
+                    } else if is_http {
+                        let resp = http.respond_status(400, "bad request")
                         sess.push(http.response_text(resp))
                         sess.closing = true
                         sess.buf = ""
+                    } else {
+                        sess.mode = MQ_MODE_LINE
                     }
-                } else {
-                    sess.mode = MQ_MODE_LINE
                 }
-            } else if sess.buf.index_of("\n") >= 0 {
+            } else if sess.buf.index_of("\n") >= 0 && !self.looks_like_http(sess.buf) {
                 sess.mode = MQ_MODE_LINE
             }
         }
@@ -385,7 +434,7 @@ impl MqServer {
         while i < ids.length() {
             let id = ids[i]
             let mut s = self.clients[id]
-            if s.subscribed != "" {
+            if s.subscribed != "" && s.out.length() < MQ_HIGH_WATER {
                 loop {
                     let d = self.broker.consume(s.subscribed)
                     match d {
@@ -430,6 +479,9 @@ impl MqServer {
                 }
             }
             if s.closing && s.out == "" {
+                s.mode = MQ_MODE_CLOSED
+            }
+            if s.out.length() > MQ_MAX_OUT {
                 s.mode = MQ_MODE_CLOSED
             }
             self.clients.insert(id, s)

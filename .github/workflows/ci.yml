@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Aegis
+        shell: pwsh
+        run: |
+          irm https://raw.githubusercontent.com/Sockney89/aegis-dist/main/install.ps1 | iex
+          "$env:LOCALAPPDATA\Aegis\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Locate clang
+        shell: pwsh
+        run: |
+          $clang = (Get-Command clang.exe -ErrorAction SilentlyContinue).Source
+          if (-not $clang) { $clang = "C:\Program Files\LLVM\bin\clang.exe" }
+          "AEGIS_CC=$clang" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Aegis version
+        run: aegis version
+
+      - name: Build
+        run: aegis build
+
+      - name: Aegis unit suites
+        run: ./test.ps1
+
+      - name: Integration harness
+        run: python tests/harness/run.py --no-build
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Aegis
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/Sockney89/aegis-dist/main/install.sh | sh
+          echo "$HOME/.aegis/bin" >> "$GITHUB_PATH"
+
+      - name: Locate clang
+        run: |
+          if ! command -v clang >/dev/null; then
+            sudo apt-get update && sudo apt-get install -y clang
+          fi
+          echo "AEGIS_CC=$(command -v clang)" >> "$GITHUB_ENV"
+
+      - name: Aegis version
+        run: aegis version
+
+      - name: Build
+        run: aegis build
+
+      - name: Aegis unit suites
+        run: bash test.sh
+
+      - name: Integration harness
+        run: python3 tests/harness/run.py --no-build

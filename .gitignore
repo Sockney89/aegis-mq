@@ -20,6 +20,10 @@
 /aegis_failed.ll
 /.aegis/
 
+# Python harness
+__pycache__/
+*.pyc
+
 # OS-generated files
 .DS_Store
 Thumbs.db

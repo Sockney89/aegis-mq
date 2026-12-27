@@ -1,5 +1,7 @@
 # Aegis MQ
 
+[![CI](https://github.com/Sockney89/aegis-mq/actions/workflows/ci.yml/badge.svg)](https://github.com/Sockney89/aegis-mq/actions/workflows/ci.yml)
+
 A small message-broker showcase written in [Aegis](https://github.com/Sockney89/aegis-dist).
 
 > **Showcase, not a clone.** Aegis MQ is **not** a mockery or reimplementation of
@@ -9,10 +11,11 @@ A small message-broker showcase written in [Aegis](https://github.com/Sockney89/
 > multi-file project layout. It exists to show Aegis's capabilities, not to
 > compete with production brokers.
 
-**Built and verified with Aegis 0.9.0.** The toolchain version matters: this
-project targets the 0.9.0 language and standard library (prelude auto-loading,
-`aegis.toml` project builds, the `Db`/`DbDriver` facade, the SQLite driver,
-`net.poll`, the JSON/HTTP/WebSocket modules). Check yours with:
+**Built and verified with Aegis 0.9.0 on Windows and Linux (Ubuntu 24.04 under
+WSL2).** The toolchain version matters: this project targets the 0.9.0 language
+and standard library (prelude auto-loading, `aegis.toml` project builds, the
+`Db`/`DbDriver` facade, the SQLite driver, `net.poll`, the JSON/HTTP/WebSocket
+modules). Check yours with:
 
 ```sh
 aegis version
@@ -29,7 +32,8 @@ aegis version
 - Typed protocol parsing with enums and exhaustive `match`
 - Design-by-contract broker methods (`requires`)
 - Configuration from environment variables and a TOML file, with validation
-- A manifest build (`aegis.toml`) plus executable unit suites
+- A manifest build (`aegis.toml`), executable unit suites, and a Python
+  integration harness that drives real sockets (CI on GitHub Actions)
 
 ## What changed in this refactor
 
@@ -47,7 +51,7 @@ This is the "aegis-mq 0.2.0" pass: the project was rewritten for Aegis 0.9.0.
 | WebSocket | Received JSON, replied `OK`, ignored it | Real JSON dispatch (publish, subscribe, ack, declare, stats...) |
 | HTTP | Three read-only routes | Full JSON API, publish/delete, metrics, shutdown |
 | Broker | `status: Int`, list rebuilds | Stable ids, `Map`-keyed messages, contracts, `Map.remove` |
-| Tests | None | `tests/broker_test.aegis`, `tests/protocol_test.aegis` |
+| Tests | None | Aegis unit suites + 82-test Python integration harness |
 
 ### Fixes
 
@@ -68,6 +72,17 @@ This is the "aegis-mq 0.2.0" pass: the project was rewritten for Aegis 0.9.0.
 - Dead `Client`/`outbuf` bookkeeping and the mismatched indentation in the
   connection loop are gone.
 - Stale `b-admin` toolchain paths in `aegis.toml` and the build scripts are gone.
+- The integration harness found and drove fixes for:
+  - a split HTTP request being misdetected as line protocol when it contained a
+    newline before the header terminator,
+  - WebSocket control frames: ping, pong, close and binary are now dispatched by
+    opcode via `Ws.recv_frame` instead of treating any empty read as a close,
+  - a final command without a trailing newline being dropped at EOF,
+  - an unbounded per-client output buffer (deliveries now pause at a 1 MiB
+    high-water mark and a 4 MiB hard cap closes the client),
+  - oversized HTTP headers (431) and malformed HTTP requests (400) falling
+    through to the line parser,
+  - `HEAD` responses carrying a body.
 
 ### Behaviour changes
 
@@ -81,17 +96,25 @@ This is the "aegis-mq 0.2.0" pass: the project was rewritten for Aegis 0.9.0.
 
 ## Prerequisites
 
-- Aegis 0.9.0: <https://github.com/Sockney89/aegis-dist>
+- Aegis 0.9.0: <https://github.com/Sockney89/aegis-dist> (Windows x64 or Linux
+  x86_64). Run `aegis version` to confirm.
 - A clang-compatible C compiler for the final link step, selected with
-  `AEGIS_CC`:
+  `AEGIS_CC`.
+
+Windows:
 
 ```powershell
 [Environment]::SetEnvironmentVariable('AEGIS_CC','C:\LLVM\bin\clang.exe','User')
 ```
 
+Linux / macOS:
+
 ```sh
 export AEGIS_CC=/usr/bin/clang
 ```
+
+On Ubuntu without clang installed: `sudo apt install clang` (the WSL2 setup
+used here already had LLVM 22 at `/usr/bin/clang-22`).
 
 SQLite is **not** an external dependency: `vendor/sqlite3.c` (SQLite 3.50.2
 amalgamation) is compiled at link time. The driver sources in
@@ -101,10 +124,12 @@ amalgamation) is compiled at link time. The driver sources in
 ## Build
 
 ```sh
-aegis build                          # reads aegis.toml, emits aegis-mq.exe
+aegis build                          # reads aegis.toml
 aegis vendor/aegis-db src --check     # type-check only (no C link step)
 aegis run                            # build and run
 ```
+
+`aegis build` emits `aegis-mq.exe` on Windows and `aegis-mq` on Linux.
 
 `aegis check` on the manifest is not usable because the manifest also lists the
 SQLite C source, and C inputs are only accepted for linking builds. Use the
@@ -114,8 +139,12 @@ directory form above for a check-only pass.
 
 ## Run
 
+```powershell
+.\aegis-mq.exe      # Windows
+```
+
 ```sh
-./aegis-mq.exe
+./aegis-mq          # Linux / macOS
 ```
 
 Defaults: TCP/HTTP/WS on `0.0.0.0:5672`, TLS on `5673` when a certificate is
@@ -267,6 +296,16 @@ src/
 tests/
   broker_test.aegis   broker unit suite
   protocol_test.aegis parser unit suite
+  harness/            Python integration harness (stdlib only)
+    server.py         broker process fixture (ports, temp dir, logs)
+    mqclient.py       MQ/2 line client
+    wsclient.py       minimal RFC 6455 client
+    httpraw.py        HTTP helpers for malformed/partial requests
+    test_*.py         protocol, connections, HTTP, WebSocket, UDP,
+                      persistence, config, robustness, soak, TLS
+    run.py            discovery + options
+.github/workflows/
+  ci.yml              build, unit suites, harness on windows-latest + ubuntu-latest
 vendor/
   aegis-db/           db.aegis + sqlite.aegis from Aegis 0.9.0
   sqlite3.c/.h        SQLite 3.50.2 amalgamation
@@ -276,6 +315,8 @@ test.ps1 / test.sh    build and run the unit suites
 
 ## Tests
 
+### Aegis unit suites
+
 ```powershell
 .\test.ps1
 ```
@@ -284,16 +325,48 @@ test.ps1 / test.sh    build and run the unit suites
 ./test.sh
 ```
 
-Or manually:
+These compile and run `tests/broker_test.aegis` and
+`tests/protocol_test.aegis`. The broker suite covers
+declare/publish/consume/ack/nack, fanout, topic matching (`*` and `#`),
+deletion, and stats. The protocol suite covers every command shape, defaults,
+and malformed arguments.
+
+### Integration harness
+
+A stdlib-only Python 3 harness that starts the real broker on free local ports
+and drives it over TCP, UDP and WebSocket sockets:
 
 ```sh
-aegis src/protocol.aegis src/broker.aegis tests/broker_test.aegis --main Tests::main --emit-exe broker_test
-./broker_test
+python tests/harness/run.py                  # full matrix (82 tests)
+python tests/harness/run.py --soak           # + 15s mixed load, ping latency
+python tests/harness/run.py --tls-pfx c.pfx  # + TLS (opt-in)
+python tests/harness/run.py -k WebSocket -v  # filter
 ```
 
-The broker suite covers declare/publish/consume/ack/nack, fanout, topic
-matching (`*` and `#`), deletion, and stats. The protocol suite covers every
-command shape, defaults, and malformed arguments.
+On Linux use `python3` instead of `python`. On Windows this runs from
+PowerShell; for the Linux build run the same command inside WSL from the
+mounted repo (`cd /mnt/d/dev/opencode/aegis-mq`).
+
+It builds the server with `aegis build` when the binary is missing
+(`--no-build` disables that). Coverage:
+
+- **Connections**: 20 concurrent clients, stalled partial lines, max_clients,
+  abrupt RSTs, half-close, 100-connection churn, idle clients, slow readers,
+  1 MiB runaway-line cap, 900 KiB payloads, 2 000 pipelined commands, final
+  line at EOF, in-flight requeue on disconnect, restart on the same port.
+- **HTTP**: every route, publish/delete, 400/404/431, partial requests, HEAD,
+  one request per connection, 1 MiB body cap, concurrent HTTP + MQ.
+- **WebSocket**: handshake accept, ping/pong, text frames up to 70 KB,
+  fragmentation, binary tolerance, JSON actions and deliveries, two sessions,
+  close handshake, disconnect requeue.
+- **Protocol, UDP, persistence, config, robustness** (random byte fuzzing,
+  malformed HTTP, 50 malformed connections, 100k tokens, NUL boundary), plus
+  optional soak and TLS suites.
+
+The harness needs no third-party packages. TLS is skipped unless a PKCS#12
+bundle is supplied (SChannel on Windows), and soak is skipped unless `--soak`
+is passed. CI runs the unit suites and the full non-soak harness on both
+`windows-latest` and `ubuntu-latest`.
 
 ## Architecture notes
 
@@ -318,7 +391,16 @@ command shape, defaults, and malformed arguments.
 - Durability is best-effort: SQLite writes are synchronous per operation but
   there is no fsync/policy tuning or crash-recovery journal beyond SQLite's own.
 - One subscription per connection; no prefetch/QoS controls.
-- WebSocket binary frames are not handled.
+- WebSocket binary frames are ignored (not dispatched), frames are capped at
+  1 MiB, and fragmented client messages are not reassembled across reads by the
+  0.9.0 runtime - send complete messages.
+- NUL bytes truncate socket reads at the runtime boundary, so they are not
+  supported inside line-protocol frames.
+- Zero-length UDP datagrams are dropped by the runtime's receive path.
+- No idle timeout: an idle connection holds a `max_clients` slot until it
+  closes.
+- Slow consumers are throttled at a 1 MiB output high-water mark; a client that
+  exceeds the 4 MiB hard cap is disconnected.
 - HTTP keep-alive is not implemented: one request per connection.
 - TLS on Windows needs a `.pfx`; the key file is POSIX-only.
 

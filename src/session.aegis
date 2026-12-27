@@ -10,6 +10,12 @@ let MQ_MODE_LINE: Int = 1
 let MQ_MODE_WS: Int = 2
 let MQ_MODE_CLOSED: Int = 3
 
+// Slow-reader backpressure: stop delivering above the high-water mark and
+// refuse to buffer more than the hard cap.
+let MQ_HIGH_WATER: Int = 1048576
+let MQ_MAX_OUT: Int = 4194304
+let MQ_MAX_FRAME: Int = 1048576
+
 struct MqSession {
     mut conn: Handle[TcpConn],
     mut id: Int,
@@ -20,6 +26,7 @@ struct MqSession {
     mut subscribed: Str,
     mut closing: Bool,
     mut inflight: List[Int],
+    mut empty_reads: Int,
 }
 
 impl MqSession {
@@ -34,6 +41,7 @@ impl MqSession {
             subscribed: "",
             closing: false,
             inflight: [],
+            empty_reads: 0,
         }
     }
 
